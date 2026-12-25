@@ -1,0 +1,50 @@
+[package]
+name = "openmapzim-iroh-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+[dependencies.openmapzim-iroh]
+path = ".."
+
+[[bin]]
+name = "fuzz_zim_reader"
+path = "fuzz_targets/fuzz_zim_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bao_decode"
+path = "fuzz_targets/fuzz_bao_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_quic_wire_frames"
+path = "fuzz_targets/fuzz_quic_wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_beacon_and_tickets"
+path = "fuzz_targets/fuzz_beacon_and_tickets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_ranges_and_paths"
+path = "fuzz_targets/fuzz_http_ranges_and_paths.rs"
+test = false
+doc = false
+bench = false

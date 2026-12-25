@@ -1,0 +1,120 @@
+@import "tailwindcss";
+
+@theme inline {
+  /* DESIGN.md: "The Field Topographic Instrument Desk" + ReUI semantic tokens */
+  --color-background: #111513;
+  --color-foreground: #f2efe9;
+  --color-card: #181f1b;
+  --color-card-foreground: #f2efe9;
+  --color-elevated: #202924;
+  --color-plate: #28342e;
+  --color-input: #141a17;
+  --color-border: rgba(201, 197, 188, 0.16);
+  --color-border-strong: rgba(201, 197, 188, 0.28);
+
+  --color-muted: #202924;
+  --color-muted-foreground: #96948c;
+  --color-prose: #c9c5bc;
+
+  --color-primary: #e06d3b;
+  --color-primary-hover: #f0804e;
+  --color-primary-foreground: #130b07;
+
+  --color-secondary: #202924;
+  --color-secondary-foreground: #f2efe9;
+
+  --color-success: #5ec296;
+  --color-success-foreground: #0e1c16;
+  --color-warning: #e5a93b;
+  --color-warning-foreground: #1d1507;
+  --color-destructive: #e5534b;
+  --color-destructive-foreground: #fdf2f1;
+  --color-info: #62b6cb;
+  --color-info-foreground: #0b181c;
+  --color-ring: #e06d3b;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: var(--color-border);
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    color-scheme: dark;
+  }
+
+  ::selection {
+    background: rgba(224, 109, 59, 0.32);
+    color: var(--color-foreground);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  input[type="range"].nsm-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    border: 1px solid var(--color-border);
+    cursor: pointer;
+  }
+  input[type="range"].nsm-slider:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  input[type="range"].nsm-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--color-primary);
+    border: 2px solid var(--color-card);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+    cursor: pointer;
+  }
+  input[type="range"].nsm-slider::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--color-primary);
+    border: 2px solid var(--color-card);
+    cursor: pointer;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(201, 197, 188, 0.25) transparent;
+  }
+}

@@ -1,0 +1,18 @@
+NoSignalMesh Node (`openmapzim-iroh` / `nosignalmesh-node`)
+Copyright 2026 NoSignalMaps & NoSignalMesh Contributors
+
+Licensed under either of:
+  - Apache License, Version 2.0 (LICENSE-APACHE)
+  - MIT License (LICENSE-MIT)
+at your option.
+
+Third-Party Notices:
+- Built on Iroh (`iroh`, `iroh-blobs`, `iroh-gossip`, `iroh-docs`), `bao-tree`,
+  `redb`, `axum`, `tokio`, `blake3`, `rustls`, `ring` (Apache-2.0/ISC),
+  `ed25519-dalek` (BSD-3-Clause), and `webpki-roots` (CDLA-Permissive-2.0).
+- Mobile FFI bindings use Mozilla UniFFI (`uniffi`, `uniffi_core`, etc.)
+  under Mozilla Public License 2.0 (`MPL-2.0`). Unmodified upstream crates.
+- Contains ZERO GPL or AGPL dependencies.
+
+Brand names (`NoSignalMesh`, `NoSignalMaps`, `NoSignalDrop`) and official
+logos are All Rights Reserved; see `../../TRADEMARKS.md`.

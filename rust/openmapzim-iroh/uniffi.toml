@@ -1,0 +1,8 @@
+[bindings.swift]
+module_name = "NoSignalMesh"
+ffi_module_name = "NoSignalMeshFFI"
+cdylib_name = "openmapzim_iroh"
+
+[bindings.kotlin]
+package_name = "org.nosignalmesh.ffi"
+cdylib_name = "openmapzim_iroh"

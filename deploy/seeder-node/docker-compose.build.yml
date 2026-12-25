@@ -1,0 +1,20 @@
+# Fast local-build override for `docker-compose.single.yml`.
+#
+# Packages the latest prebuilt static-musl `nosignalmesh-node` Rust release
+# binary (~3s build, zero Rust compilation required):
+#   docker compose -f docker-compose.single.yml -f docker-compose.build.yml up -d --build
+#
+# Pin a release version or package local `dist/nosignalmesh` tarballs via env vars:
+#   NOSIGNALMESH_VERSION=v0.1.0 docker compose -f docker-compose.single.yml -f docker-compose.build.yml build
+#   NOSIGNALMESH_BINARY_SOURCE=local docker compose -f docker-compose.single.yml -f docker-compose.build.yml build
+
+services:
+  nosignalmesh-node:
+    image: ${NOSIGNALMESH_IMAGE:-nosignalmesh-node:local}
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.nosignalmesh
+      args:
+        BINARY_SOURCE: "${NOSIGNALMESH_BINARY_SOURCE:-release}"
+        NOSIGNALMESH_VERSION: "${NOSIGNALMESH_VERSION:-latest}"
+        NOSIGNALMESH_REPO: "${NOSIGNALMESH_REPO:-nosignal-org/nosignalmesh}"

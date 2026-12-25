@@ -1,0 +1,6 @@
+rust/openmapzim-iroh/target/
+apps/nosignalmesh-ui/node_modules/
+apps/nosignalmesh-ui/dist/
+*.env
+.env*
+.DS_Store

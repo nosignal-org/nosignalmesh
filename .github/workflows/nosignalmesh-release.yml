@@ -1,0 +1,434 @@
+name: NoSignalMesh Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "nosignalmesh-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version override (optional; defaults to Cargo.toml)"
+        required: false
+        type: string
+      push_docker:
+        description: "Push multi-arch container image to GHCR on manual dispatch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: "0.17.1"
+  CARGO_ZIGBUILD_VERSION: "0.25.1"
+
+jobs:
+  build-linux-windows:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            smoke_run: true
+          - target: aarch64-unknown-linux-musl
+            smoke_run: false
+          - target: armv7-unknown-linux-musleabihf
+            smoke_run: false
+          - target: x86_64-pc-windows-gnu
+            smoke_run: false
+          - target: aarch64-pc-windows-gnullvm
+            smoke_run: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          sudo mkdir -p /opt/zig
+          sudo tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "${GITHUB_PATH}"
+          rm -f /tmp/zig.tar.xz
+          cargo install cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}" --locked
+
+      - name: Build & package ${{ matrix.target }}
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION_ARGS=()
+          if [[ -n "${RELEASE_VERSION}" ]]; then
+            VERSION_ARGS+=(--version "${RELEASE_VERSION}")
+          fi
+          bash scripts/build_nosignalmesh_release.sh \
+            --targets "${BUILD_TARGET}" \
+            --no-universal \
+            --force-zigbuild \
+            ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
+
+      - name: Binary inspection & Linux smoke gate
+        run: |
+          set -euo pipefail
+          BIN="rust/openmapzim-iroh/target/${{ matrix.target }}/release/nosignalmesh-node"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            BIN="${BIN}.exe"
+          fi
+          file "${BIN}"
+          if [[ "${{ matrix.target }}" == *linux-musl* || "${{ matrix.target }}" == *linux-musleabihf* ]]; then
+            readelf -d "${BIN}" 2>&1 | grep -i NEEDED && { echo "ERROR: unexpected dynamic NEEDED entry"; exit 1; } || true
+          fi
+          if [[ "${{ matrix.smoke_run }}" == "true" ]]; then
+            "${BIN}" --help | grep -q "nosignalmesh-node"
+            "${BIN}" --version | grep -q "nosignalmesh-node"
+            "${BIN}" --print-version-json
+            ! "${BIN}" --definitely-unknown-flag >/dev/null 2>&1
+            TMPDIR="$(mktemp -d)"
+            "${BIN}" --no-open --no-mdns --relay-mode disabled --network-mode airgapped \
+              --listen 127.0.0.1:18094 --state-dir "${TMPDIR}/state" --zim-dir "${TMPDIR}/zims" &
+            PID=$!
+            trap 'kill ${PID} 2>/dev/null || true; rm -rf "${TMPDIR}"' EXIT
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18094/api/mesh/health >/dev/null 2>&1; then break; fi
+              sleep 0.5
+            done
+            curl -fsS http://127.0.0.1:18094/api/mesh/health | grep -q '"node_connected":true'
+            curl -fsS http://127.0.0.1:18094/api/catalog.json | grep -q '"archive_count"'
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18094/content/missing/index.html)"
+            test "${CODE}" -eq 404
+          fi
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nosignalmesh-${{ matrix.target }}
+          path: |
+            dist/nosignalmesh/*.tar.gz
+            dist/nosignalmesh/*.zip
+            dist/nosignalmesh/SHA256SUMS.txt
+            dist/nosignalmesh/release-manifest.json
+          if-no-files-found: error
+
+  smoke-windows:
+    name: Smoke test Windows x86_64 binary
+    needs: [build-linux-windows]
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows x86_64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nosignalmesh-x86_64-pc-windows-gnu
+          path: win-artifact
+
+      - name: Run Windows CLI, health, storage & /content/ smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Get-ChildItem -Path win-artifact -Filter "*-x86_64-pc-windows-gnu.zip" | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath win-unpacked -Force
+          $bin = Get-ChildItem -Path win-unpacked -Recurse -Filter "nosignalmesh-node.exe" | Select-Object -First 1
+          & $bin.FullName --help | Select-String "nosignalmesh-node" | Out-Null
+          & $bin.FullName --version | Select-String "nosignalmesh-node" | Out-Null
+          $vjson = (& $bin.FullName --print-version-json) | ConvertFrom-Json
+          if ($vjson.binary -ne "nosignalmesh-node") { throw "Unexpected version JSON" }
+
+          $tmp = Join-Path $env:TEMP "nsm-win-smoke"
+          New-Item -ItemType Directory -Force -Path (Join-Path $tmp "state"), (Join-Path $tmp "zims") | Out-Null
+          $proc = Start-Process -FilePath $bin.FullName -ArgumentList @(
+            "--no-open", "--no-mdns", "--relay-mode", "disabled", "--network-mode", "airgapped",
+            "--listen", "127.0.0.1:18094",
+            "--state-dir", (Join-Path $tmp "state"),
+            "--zim-dir", (Join-Path $tmp "zims")
+          ) -PassThru -NoNewWindow
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $h = Invoke-RestMethod -Uri "http://127.0.0.1:18094/api/mesh/health" -TimeoutSec 2
+                if ($h.node_connected -eq $true) { $ready = $true; break }
+              } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ready) { throw "nosignalmesh-node.exe failed health check" }
+            $st = Invoke-RestMethod -Uri "http://127.0.0.1:18094/api/mesh/storage" -TimeoutSec 2
+            if ($st.checked_via -ne "win32_get_disk_free_space_ex") {
+              throw "Expected win32_get_disk_free_space_ex, got $($st.checked_via)"
+            }
+            $cat = Invoke-RestMethod -Uri "http://127.0.0.1:18094/api/catalog.json" -TimeoutSec 2
+            if ($null -eq $cat.archive_count) { throw "Missing archive_count in /api/catalog.json" }
+            try {
+              Invoke-WebRequest -Uri "http://127.0.0.1:18094/content/missing/index.html" -TimeoutSec 2 | Out-Null
+              throw "Expected 404 for missing ZIM content"
+            } catch {
+              if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw }
+            }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          }
+
+  build-macos:
+    name: Build & smoke test macOS (arm64, x86_64, universal)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build & package macOS targets + universal lipo
+        env:
+          RELEASE_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          VERSION_ARGS=()
+          if [[ -n "${RELEASE_VERSION}" ]]; then
+            VERSION_ARGS+=(--version "${RELEASE_VERSION}")
+          fi
+          bash scripts/build_nosignalmesh_release.sh \
+            --targets "aarch64-apple-darwin,x86_64-apple-darwin" \
+            ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"}
+
+      - name: Binary inspection & macOS smoke gate
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="rust/openmapzim-iroh/target/${t}/release/nosignalmesh-node"
+            file "${BIN}"
+            otool -L "${BIN}"
+          done
+          BIN="rust/openmapzim-iroh/target/aarch64-apple-darwin/release/nosignalmesh-node"
+          "${BIN}" --help | grep -q "nosignalmesh-node"
+          "${BIN}" --version | grep -q "nosignalmesh-node"
+          "${BIN}" --print-version-json
+          ! "${BIN}" --definitely-unknown-flag >/dev/null 2>&1
+          TMPDIR="$(mktemp -d)"
+          "${BIN}" --no-open --no-mdns --relay-mode disabled --network-mode airgapped \
+            --listen 127.0.0.1:18094 --state-dir "${TMPDIR}/state" --zim-dir "${TMPDIR}/zims" &
+          PID=$!
+          trap 'kill ${PID} 2>/dev/null || true; rm -rf "${TMPDIR}"' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18094/api/mesh/health >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18094/api/mesh/health | grep -q '"node_connected":true'
+          curl -fsS http://127.0.0.1:18094/api/catalog.json | grep -q '"archive_count"'
+          CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18094/content/missing/index.html)"
+          test "${CODE}" -eq 404
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nosignalmesh-macos
+          path: |
+            dist/nosignalmesh/*.tar.gz
+            dist/nosignalmesh/SHA256SUMS.txt
+            dist/nosignalmesh/release-manifest.json
+          if-no-files-found: error
+
+  assemble-release:
+    name: Assemble unified release & publish GitHub Release
+    needs: [build-linux-windows, smoke-windows, build-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/nsm-artifacts
+
+      - name: Merge archives, checksums, and release-manifest.json
+        run: |
+          set -euo pipefail
+          mkdir -p dist/nosignalmesh
+          find /tmp/nsm-artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/nosignalmesh/ \;
+          (cd dist/nosignalmesh && sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt)
+          python3 - <<'PY'
+          import json, pathlib
+          manifests = sorted(pathlib.Path("/tmp/nsm-artifacts").rglob("release-manifest.json"))
+          assert manifests, "No release-manifest.json files found"
+          base = json.loads(manifests[0].read_text(encoding="utf-8"))
+          merged = {}
+          for mpath in manifests:
+              m = json.loads(mpath.read_text(encoding="utf-8"))
+              for art in m.get("artifacts", []):
+                  merged[art["target"]] = art
+          if "x86_64-pc-windows-gnu" in merged:
+              merged["x86_64-pc-windows-gnu"]["test_status"] = "verified_on_hardware"
+              merged["x86_64-pc-windows-gnu"]["test_host"] = "github-actions windows-latest"
+          base["artifacts"] = [merged[k] for k in sorted(merged)]
+          out = pathlib.Path("dist/nosignalmesh/release-manifest.json")
+          out.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
+          print(f"Merged {len(base['artifacts'])} artifacts into {out}")
+          PY
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: nosignalmesh-release-bundle
+          path: dist/nosignalmesh/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" \
+            dist/nosignalmesh/*.tar.gz \
+            dist/nosignalmesh/*.zip \
+            dist/nosignalmesh/SHA256SUMS.txt \
+            dist/nosignalmesh/release-manifest.json \
+            --repo "${GITHUB_REPOSITORY:-nosignal-org/nosignalmesh}" \
+            --title "NoSignalMesh ${TAG}" \
+            --generate-notes
+
+  publish-docker:
+    name: Build & publish multi-arch Docker image (GHCR)
+    needs: [assemble-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download unified release bundle (static-musl tarballs + SHA256SUMS)
+        uses: actions/download-artifact@v4
+        with:
+          name: nosignalmesh-release-bundle
+          path: dist/nosignalmesh
+
+      - name: Compute Docker image metadata & tags
+        id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PUSH_DOCKER: ${{ github.event.inputs.push_docker }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER:-nosignal-org}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER_LOWER}/nosignalmesh-node"
+          CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+
+          SHOULD_PUSH="false"
+          if [[ "${GITHUB_REF}" == refs/tags/* || "${INPUT_PUSH_DOCKER}" == "true" ]]; then
+            SHOULD_PUSH="true"
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME#nosignalmesh-}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW_TAG="v${INPUT_VERSION#v}"
+          else
+            VER="$(python3 -c 'import json; print(json.load(open("dist/nosignalmesh/release-manifest.json"))["version"])')"
+            RAW_TAG="v${VER#v}"
+          fi
+          CLEAN_VER="${RAW_TAG#v}"
+
+          TAGS="${IMAGE}:sha-${SHORT_SHA}"
+          if [[ "${GITHUB_REF}" == refs/tags/* || "${INPUT_PUSH_DOCKER}" == "true" ]]; then
+            TAGS="${IMAGE}:${RAW_TAG},${IMAGE}:sha-${SHORT_SHA}"
+            if [[ "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              TAGS="${TAGS},${IMAGE}:v${BASH_REMATCH[1]}.${BASH_REMATCH[2]},${IMAGE}:latest"
+            fi
+          fi
+
+          {
+            echo "image=${IMAGE}"
+            echo "version=${CLEAN_VER}"
+            echo "created=${CREATED}"
+            echo "should_push=${SHOULD_PUSH}"
+            echo "tags=${TAGS}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Image: ${IMAGE} (version=${CLEAN_VER}, push=${SHOULD_PUSH}, tags=${TAGS})"
+
+      - name: Set up QEMU for multi-arch (arm64, armv7)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & smoke-test linux/amd64 container locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.nosignalmesh
+          platforms: linux/amd64
+          load: true
+          tags: nosignalmesh-node:ci-smoke
+          build-args: |
+            BINARY_SOURCE=local
+            LOCAL_DIST_DIR=dist/nosignalmesh
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+            IMAGE_REVISION=${{ github.sha }}
+            IMAGE_CREATED=${{ steps.meta.outputs.created }}
+
+      - name: Run container runtime & healthcheck smoke tests
+        run: |
+          set -euo pipefail
+          docker run --rm nosignalmesh-node:ci-smoke --version | grep -q "nosignalmesh-node"
+          docker run --rm nosignalmesh-node:ci-smoke --print-version-json | grep -q '"binary":"nosignalmesh-node"'
+          docker run --rm --entrypoint /usr/local/bin/openmapzim-iroh nosignalmesh-node:ci-smoke --version | grep -q "nosignalmesh-node"
+          UID_OUT="$(docker run --rm --entrypoint /bin/sh nosignalmesh-node:ci-smoke -c 'id -u')"
+          test "${UID_OUT}" = "10001"
+
+          CID="$(docker run -d --rm \
+            -e OPENMAPZIM_RELAY_MODE=disabled \
+            -e OPENMAPZIM_NETWORK_MODE=airgapped \
+            -e NOSIGNAL_NO_MDNS=true \
+            nosignalmesh-node:ci-smoke \
+            --no-open --no-mdns --relay-mode disabled --network-mode airgapped)"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker exec "${CID}" wget -qO- http://127.0.0.1:8094/api/mesh/health 2>/dev/null | grep -q '"node_connected":true'; then
+              echo "Container healthcheck passed"
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec "${CID}" wget -qO- http://127.0.0.1:8094/api/mesh/health | grep -q '"node_connected":true'
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build multi-arch OCI image (amd64, arm64, armv7) & push to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.nosignalmesh
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: ${{ steps.meta.outputs.should_push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            BINARY_SOURCE=local
+            LOCAL_DIST_DIR=dist/nosignalmesh
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+            IMAGE_REVISION=${{ github.sha }}
+            IMAGE_CREATED=${{ steps.meta.outputs.created }}

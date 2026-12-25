@@ -1,0 +1,126 @@
+# Streamlined single-container NoSignalMesh seeder & offline map viewer deployment.
+# Consolidates P2P swarm seeding, policy enforcement, header-only archive scanning,
+# reboot-safe embedded redb metrics, /api/mesh/* dashboard APIs, Prometheus /metrics,
+# /api/catalog.json, streaming HTTP 206 /downloads/*, and native local browser ZIM
+# map serving (/content/<archive_id>/* and /ui/<archive_id>/*) inside a single
+# `nosignalmesh-node` binary — no external Kiwix container required for multi-ZIM maps.
+#
+# Pull prebuilt multi-arch image from GHCR (default):
+#   docker compose -f docker-compose.single.yml up -d
+#
+# Or build locally in ~3s from the latest static-musl Rust release binary
+# (no Rust toolchain required):
+#   docker compose -f docker-compose.single.yml -f docker-compose.build.yml up -d --build
+#
+# Optional standalone Kiwix OPDS/reader compatibility is enabled with:
+#   docker compose -f docker-compose.single.yml --profile kiwix up -d
+
+services:
+  nosignalmesh-node:
+    image: ${NOSIGNALMESH_IMAGE:-ghcr.io/nosignal-org/nosignalmesh-node:latest}
+    container_name: nosignalmesh-node
+    restart: unless-stopped
+    read_only: false
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    stop_grace_period: 20s
+    # Note: `--quic-bind 0.0.0.0:11204` automatically pairs best-effort IPv6 `[::]:11204`
+    # on dual-stack hosts. Default Docker bridge networking is IPv4-only and isolates LAN
+    # mDNS multicast; on Linux hosts/NAS boxes that want native IPv6 QUIC or LAN mDNS
+    # discovery, switch to `network_mode: host` (removing `ports:`) or attach an IPv6 bridge.
+    ports:
+      - "${NOSIGNALMESH_HTTP_PORT:-8094}:8094"
+      - "${NOSIGNALMESH_QUIC_PORT:-11204}:11204/udp"
+      # Optional read-only LAN drop/catalog listener when --drop-listen 0.0.0.0:8095 is enabled:
+      # - "${NOSIGNALMESH_DROP_PORT:-8095}:8095"
+    environment:
+      OPENMAPZIM_IROH_LISTEN: "0.0.0.0:8094"
+      OPENMAPZIM_QUIC_BIND: "0.0.0.0:11204"
+      OPENMAPZIM_STATE_DIR: "/srv/mesh-state"
+      OPENMAPZIM_DOWNLOADS_DIR: "/srv/downloads"
+      NOSIGNAL_CACHE_DIR: "/srv/cache"
+      NOSIGNAL_NO_OPEN: "true"
+      OPENMAPZIM_RELAY_MODE: "${OPENMAPZIM_RELAY_MODE:-default}"
+      OPENMAPZIM_NETWORK_MODE: "${OPENMAPZIM_NETWORK_MODE:-internet_mesh}"
+      OPENMAPZIM_STRIP_PRIVATE_ADDRS: "${OPENMAPZIM_STRIP_PRIVATE_ADDRS:-true}"
+      OPENMAPZIM_MAX_STORAGE_MIB: "${OPENMAPZIM_MAX_STORAGE_MIB:-0}"
+      NOSIGNAL_SITE_NAME: "${NOSIGNAL_SITE_NAME:-edge-seeder}"
+      OPENMAPZIM_CUSTOM_RELAY_URL: "${OPENMAPZIM_CUSTOM_RELAY_URL:-}"
+      OPENMAPZIM_CUSTOM_ALPN: "${OPENMAPZIM_CUSTOM_ALPN:-/nosignalmesh/bao-range/1}"
+      # Operator console auth (enabled by default).
+      # First boot creates /srv/mesh-state/admin_auth.json (0600) with a one-time
+      # `admin` bootstrap password printed once to `docker logs nosignalmesh-node`
+      # unless NOSIGNAL_ADMIN_INIT_PASSWORD (>= 8 chars) is provided here.
+      # First login requires rotating to a new >= 12-char password before accessing
+      # protected operator controls.
+      NOSIGNAL_ADMIN_INIT_PASSWORD: "${NOSIGNAL_ADMIN_INIT_PASSWORD:-}"
+      # Set to "true" (or "1") only for isolated local development to disable auth.
+      NOSIGNAL_AUTH_DISABLED: "${NOSIGNAL_AUTH_DISABLED:-false}"
+    volumes:
+      - ./downloads:/srv/downloads
+      - ./mesh-state:/srv/mesh-state
+      - ./slicer-cache:/srv/cache:ro
+    command:
+      - --listen
+      - "0.0.0.0:8094"
+      - --quic-bind
+      - "0.0.0.0:11204"
+      - --state-dir
+      - "/srv/mesh-state"
+      - --downloads-dir
+      - "/srv/downloads"
+      - --cache-dir
+      - "/srv/cache"
+      - --relay-mode
+      - "${OPENMAPZIM_RELAY_MODE:-default}"
+      - --network-mode
+      - "${OPENMAPZIM_NETWORK_MODE:-internet_mesh}"
+      - --strip-private-addrs
+      - --max-storage-mib
+      - "${OPENMAPZIM_MAX_STORAGE_MIB:-0}"
+      - --site-name
+      - "${NOSIGNAL_SITE_NAME:-edge-seeder}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8094/api/mesh/health >/dev/null 2>&1 || wget -qO- http://[::1]:8094/api/mesh/health >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # Optional standalone Kiwix server (for Wikipedia/iFixit/third-party ZIMs or OPDS clients).
+  # Note: NoSignalMaps multi-ZIM maps are served natively by `nosignalmesh-node` on :8094
+  # at /content/openmapzim_viewer/index.html without needing this profile.
+  kiwix-serve:
+    image: ghcr.io/kiwix/kiwix-serve:3.8.1
+    container_name: nosignalmesh-kiwix
+    restart: unless-stopped
+    profiles:
+      - kiwix
+    ports:
+      - "${KIWIX_HTTP_PORT:-8090}:8080"
+    volumes:
+      - ./downloads:/data:ro
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        rm -f /tmp/library.xml
+        for z in /data/*.zim; do
+          [ -f "$$z" ] || continue
+          case "$$(basename "$$z")" in
+            personal_tracks*) continue ;;
+          esac
+          kiwix-manage /tmp/library.xml add "$$z" || true
+        done
+        if [ -f /tmp/library.xml ]; then
+          exec kiwix-serve --port 8080 --library /tmp/library.xml
+        else
+          echo "No public .zim files found in /data; waiting for archives..."
+          exec kiwix-serve --port 8080 /data/*.zim
+        fi
