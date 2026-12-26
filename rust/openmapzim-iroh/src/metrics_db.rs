@@ -202,6 +202,8 @@ pub struct PrometheusExtra {
     pub storage_budget_bytes: u64,
     pub ledbat_rtt_p50_ms: f64,
     pub ledbat_rtt_p95_ms: f64,
+    pub ledbat_base_rtt_ms: f64,
+    pub ledbat_queuing_delay_ms: f64,
     pub ledbat_aimd_scale: f64,
     pub ledbat_backoff_active: bool,
     pub zim_scan_cache_hits: u64,
@@ -1149,6 +1151,14 @@ impl MetricsDb {
         let _ = writeln!(out, "# HELP nosignalmesh_ledbat_rtt_p95_ms Observed p95 RTT in milliseconds.");
         let _ = writeln!(out, "# TYPE nosignalmesh_ledbat_rtt_p95_ms gauge");
         let _ = writeln!(out, "nosignalmesh_ledbat_rtt_p95_ms {:.3}", extra.ledbat_rtt_p95_ms);
+
+        let _ = writeln!(out, "# HELP nosignalmesh_ledbat_base_rtt_ms Rolling minimum baseline RTT in milliseconds.");
+        let _ = writeln!(out, "# TYPE nosignalmesh_ledbat_base_rtt_ms gauge");
+        let _ = writeln!(out, "nosignalmesh_ledbat_base_rtt_ms {:.3}", extra.ledbat_base_rtt_ms);
+
+        let _ = writeln!(out, "# HELP nosignalmesh_ledbat_queuing_delay_ms Estimated queuing delay delta above baseline RTT in milliseconds.");
+        let _ = writeln!(out, "# TYPE nosignalmesh_ledbat_queuing_delay_ms gauge");
+        let _ = writeln!(out, "nosignalmesh_ledbat_queuing_delay_ms {:.3}", extra.ledbat_queuing_delay_ms);
 
         let _ = writeln!(out, "# HELP nosignalmesh_ledbat_aimd_scale Current LEDBAT AIMD scaling factor.");
         let _ = writeln!(out, "# TYPE nosignalmesh_ledbat_aimd_scale gauge");

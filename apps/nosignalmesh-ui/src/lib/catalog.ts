@@ -9,6 +9,11 @@ export const CATEGORY_ORDER = [
   "marine-uhd",
   "trails",
   "streets",
+  "routing",
+  "addresses",
+  "pois",
+  "boundaries",
+  "landcover",
   "knowledge",
   "apps",
 ] as const;
@@ -22,6 +27,11 @@ export const CATEGORY_LABELS: Record<string, string> = {
   "marine-uhd": "Marine S-102 UHD",
   trails: "Trails",
   streets: "Streets",
+  routing: "Road Routing",
+  addresses: "Street Addresses",
+  pois: "Points of Interest",
+  boundaries: "Public Lands",
+  landcover: "Landcover & RF",
   knowledge: "Knowledge",
   apps: "Apps & Viewer",
 };
@@ -46,12 +56,15 @@ export function isCoreViewerPack(pack: CatalogPack): boolean {
 
 export function inferCategory(pack: CatalogPack): string {
   const lt = String(pack.layer_type || "").trim().toLowerCase();
+  const lk = String(pack.layer_kind || "").trim().toLowerCase();
   const raw = String(pack.category || pack.project || "").trim().toLowerCase();
   const fn = pack.filename.toLowerCase();
 
   if (
     lt === "terrain-uhd" ||
     lt === "terrain_uhd" ||
+    lk === "terrain-uhd" ||
+    lk === "terrain_uhd" ||
     raw === "terrain-uhd" ||
     raw === "terrain_uhd" ||
     fn.includes("terrain_uhd") ||
@@ -62,6 +75,8 @@ export function inferCategory(pack: CatalogPack): string {
   if (
     lt === "marine-uhd" ||
     lt === "marine-s102-uhd" ||
+    lk === "marine-uhd" ||
+    lk === "marine-s102-uhd" ||
     raw === "marine-uhd" ||
     raw === "marine_uhd" ||
     raw === "marine-s102-uhd" ||
@@ -73,12 +88,76 @@ export function inferCategory(pack: CatalogPack): string {
     return "marine-uhd";
   }
 
+  // Routing & Addresses MUST be matched before generic "route"/"trail" or default "terrain" fallback.
+  if (
+    lk === "routing" ||
+    lt === "routing" ||
+    raw === "routing" ||
+    raw.includes("routing") ||
+    fn.startsWith("nosignal_routing") ||
+    fn.startsWith("routing_") ||
+    fn.includes("_routing_")
+  ) {
+    return "routing";
+  }
+  if (
+    lk === "addresses" ||
+    lt === "addresses" ||
+    raw === "addresses" ||
+    raw.includes("address") ||
+    fn.startsWith("nosignal_addresses") ||
+    fn.startsWith("addresses_") ||
+    fn.startsWith("overture_addresses") ||
+    fn.includes("_addresses_")
+  ) {
+    return "addresses";
+  }
+  if (
+    lk === "streets" ||
+    lk === "streetzim" ||
+    lt === "streets" ||
+    lt === "streetzim" ||
+    raw === "streets" ||
+    raw === "streetzim" ||
+    raw.includes("street") ||
+    raw.includes("osm") ||
+    raw.includes("road") ||
+    fn.startsWith("nosignal_streets") ||
+    fn.includes("_streets_") ||
+    fn.includes("street") ||
+    fn.includes("osm-")
+  ) {
+    return "streets";
+  }
+  if (lk === "pois" || lt === "pois" || raw === "pois" || fn.startsWith("nosignal_pois") || fn.startsWith("pois_")) {
+    return "pois";
+  }
+  if (
+    lk === "boundaries" ||
+    lt === "boundaries" ||
+    raw === "boundaries" ||
+    raw.includes("public_land") ||
+    fn.startsWith("nosignal_lands") ||
+    fn.includes("public_lands")
+  ) {
+    return "boundaries";
+  }
+  if (
+    lk === "landcover" ||
+    lt === "landcover" ||
+    raw === "landcover" ||
+    raw === "rf_clutter" ||
+    fn.includes("landcover") ||
+    fn.startsWith("rf_clutter_")
+  ) {
+    return "landcover";
+  }
+
   if (raw.includes("basemap") || raw.includes("world_base")) return "basemap";
   if (raw.includes("terrain") || raw.includes("dem") || raw.includes("lidar")) return "terrain";
   if (raw.includes("imagery") || raw.includes("naip") || raw.includes("sat")) return "imagery";
   if (raw.includes("marine") || raw.includes("bathy") || raw.includes("s102")) return "marine";
   if (raw.includes("trail") || raw.includes("route")) return "trails";
-  if (raw.includes("street") || raw.includes("osm") || raw.includes("road")) return "streets";
   if (raw.includes("knowledge") || raw.includes("wiki") || raw.includes("nomad") || raw.includes("ham")) {
     return "knowledge";
   }
@@ -88,7 +167,6 @@ export function inferCategory(pack: CatalogPack): string {
   if (fn.includes("marine")) return "marine";
   if (fn.includes("imagery")) return "imagery";
   if (fn.includes("trail")) return "trails";
-  if (fn.includes("street") || fn.includes("osm-")) return "streets";
   if (fn.includes("wikipedia") || fn.includes("zimgit") || fn.includes("ham")) return "knowledge";
   if (fn.includes("viewer") || fn.includes("_ui_")) return "apps";
   return "terrain";
@@ -112,6 +190,7 @@ export function inferIsDuplicatePilot(pack: CatalogPack): boolean {
 export function inferSliceable(pack: CatalogPack): boolean {
   if (typeof pack.sliceable === "boolean") return pack.sliceable;
   const cat = inferCategory(pack);
+  if (cat === "routing" || cat === "addresses") return false;
   return (
     cat === "terrain" ||
     cat === "terrain-uhd" ||

@@ -62,11 +62,15 @@ pub struct ZimBinaryHeader {
     pub checksum_pos: u64,
 }
 
-/// Cached stat-validated metadata for one archive and its optional `.zim.idx` sidecar.
+/// Cached stat-validated metadata for one shared file/archive and its optional `.zim.idx` sidecar.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedArchiveMeta {
     pub filename: String,
     pub project: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_kind: String,
     pub size_bytes: u64,
     pub mtime_ns: u128,
     pub zim_header: ZimBinaryHeader,
@@ -127,6 +131,110 @@ pub fn is_private_track_path(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase().starts_with("personal_tracks"))
         .unwrap_or(false)
+}
+
+/// Returns `true` if `filename` is an internal reserved temp/sidecar suffix excluded from sharing.
+pub fn is_reserved_internal_filename(filename: &str) -> bool {
+    let low = filename.to_ascii_lowercase();
+    low.ends_with(".part") || low.ends_with(".tmp") || low.ends_with(".nosignal.json")
+}
+
+/// Lightweight zero-dependency MIME type inference from filename extension.
+pub fn infer_mime_type(filename: &str) -> &'static str {
+    let low = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    if low.ends_with(".zim.idx") {
+        return "application/json";
+    }
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        return "application/gzip";
+    }
+    if low.ends_with(".tar.zst") || low.ends_with(".tzst") {
+        return "application/zstd";
+    }
+    match Path::new(&low).extension().and_then(|e| e.to_str()) {
+        Some("zim") => "application/x-zim",
+        Some("pdf") => "application/pdf",
+        Some("epub") => "application/epub+zip",
+        Some("md") | Some("markdown") => "text/markdown",
+        Some("txt") | Some("log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("json") | Some("geojson") => "application/json",
+        Some("html") | Some("htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") | Some("opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
+        Some("m4a") => "audio/mp4",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("tif") | Some("tiff") => "image/tiff",
+        Some("gguf") | Some("onnx") | Some("safetensors") | Some("ggml") => {
+            "application/octet-stream"
+        }
+        Some("zip") => "application/zip",
+        Some("tar") => "application/x-tar",
+        Some("gz") => "application/gzip",
+        Some("zst") => "application/zstd",
+        Some("xz") => "application/x-xz",
+        Some("7z") => "application/x-7z-compressed",
+        Some("gpx") => "application/gpx+xml",
+        Some("kml") => "application/vnd.google-earth.kml+xml",
+        Some("kmz") => "application/vnd.google-earth.kmz",
+        Some("mbtiles") => "application/vnd.mapbox-vector-tile",
+        Some("pmtiles") => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Classifies any shared file into a canonical Tier 1 `file_kind`:
+/// `zim`, `document`, `media`, `model`, `archive`, `geodata`, or `other`.
+pub fn infer_file_kind(filename: &str) -> &'static str {
+    let low = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    if low.ends_with(".zim") {
+        return "zim";
+    }
+    if low.ends_with(".tar.gz")
+        || low.ends_with(".tgz")
+        || low.ends_with(".tar.zst")
+        || low.ends_with(".tzst")
+        || low.ends_with(".tar.xz")
+    {
+        return "archive";
+    }
+    match Path::new(&low).extension().and_then(|e| e.to_str()) {
+        Some("pdf" | "epub" | "txt" | "md" | "markdown" | "doc" | "docx" | "odt" | "rtf" | "csv" | "html" | "htm") => {
+            "document"
+        }
+        Some("mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "mp3" | "ogg" | "opus" | "wav" | "flac" | "m4a" | "jpg" | "jpeg" | "png" | "webp" | "gif" | "svg" | "bmp" | "tif" | "tiff") => {
+            "media"
+        }
+        Some("gguf" | "ggml" | "onnx" | "safetensors" | "pt" | "pth" | "ckpt" | "tflite") => {
+            "model"
+        }
+        Some("zip" | "tar" | "gz" | "zst" | "xz" | "bz2" | "7z" | "rar" | "iso" | "dmg" | "deb" | "rpm" | "appimage" | "apk" | "ipa") => {
+            "archive"
+        }
+        Some("gpx" | "kml" | "kmz" | "geojson" | "mbtiles" | "pmtiles" | "shp" | "gpkg" | "dem" | "hgt") => {
+            "geodata"
+        }
+        _ => "other",
+    }
 }
 
 /// Classifies an archive filename into a canonical project/category using both
@@ -205,6 +313,9 @@ pub fn infer_project(filename: &str) -> &'static str {
     }
     if low.starts_with("nosignal_tak") {
         return "tak";
+    }
+    if !low.ends_with(".zim") {
+        return infer_file_kind(&low);
     }
     "terrazim"
 }
@@ -552,12 +663,13 @@ impl ZimScanCache {
     }
 
     /// Scans `downloads_dir` using cached `(size, mtime_ns)` metadata, reading only small
-    /// binary/JSON headers for new or modified archives. Never hashes archive contents.
+    /// binary/JSON headers for new or modified `.zim` archives and lightweight stat/MIME metadata
+    /// for any other eligible non-private shared file. Never hashes file contents.
     pub fn scan_dir(&self, downloads_dir: &Path) -> Vec<CachedArchiveMeta> {
         if !downloads_dir.is_dir() {
             return Vec::new();
         }
-        let mut zim_paths: Vec<PathBuf> = match fs::read_dir(downloads_dir) {
+        let mut item_paths: Vec<PathBuf> = match fs::read_dir(downloads_dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|v| v.path()))
                 .filter(|p| {
@@ -568,18 +680,21 @@ impl ZimScanCache {
                         Some(n) => n,
                         None => return false,
                     };
-                    !name.starts_with('.') && name.ends_with(".zim")
+                    let low = name.to_ascii_lowercase();
+                    !name.starts_with('.')
+                        && !is_reserved_internal_filename(&low)
+                        && !low.ends_with(".zim.idx")
                 })
                 .collect(),
             Err(_) => return Vec::new(),
         };
-        zim_paths.sort();
+        item_paths.sort();
 
-        let mut results = Vec::with_capacity(zim_paths.len());
+        let mut results = Vec::with_capacity(item_paths.len());
         let mut next_cache: HashMap<PathBuf, CachedArchiveMeta> =
-            HashMap::with_capacity(zim_paths.len());
+            HashMap::with_capacity(item_paths.len());
 
-        for zpath in zim_paths {
+        for zpath in item_paths {
             let zmeta = match fs::metadata(&zpath) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -591,11 +706,16 @@ impl ZimScanCache {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
+            let is_zim = filename.to_ascii_lowercase().ends_with(".zim");
 
             let idx_path = PathBuf::from(format!("{}.idx", zpath.display()));
-            let (idx_present, idx_bytes, idx_mtime_ns) = match fs::metadata(&idx_path) {
-                Ok(im) if im.is_file() => (true, im.len(), file_mtime_ns(&im)),
-                _ => (false, 0, 0),
+            let (idx_present, idx_bytes, idx_mtime_ns) = if is_zim {
+                match fs::metadata(&idx_path) {
+                    Ok(im) if im.is_file() => (true, im.len(), file_mtime_ns(&im)),
+                    _ => (false, 0, 0),
+                }
+            } else {
+                (false, 0, 0)
             };
 
             if let Some(cached) = self.entries.read().get(&zpath) {
@@ -616,7 +736,11 @@ impl ZimScanCache {
             self.cache_misses.fetch_add(1, Ordering::Relaxed);
             self.files_scanned.fetch_add(1, Ordering::Relaxed);
 
-            let (zim_header, z_bytes_read) = read_zim_binary_header(&zpath);
+            let (zim_header, z_bytes_read) = if is_zim {
+                read_zim_binary_header(&zpath)
+            } else {
+                (ZimBinaryHeader::default(), 0)
+            };
             let idx_meta = if idx_present {
                 read_idx_header_metadata(&idx_path, Some(idx_bytes))
             } else {
@@ -625,8 +749,12 @@ impl ZimScanCache {
             self.header_bytes_read
                 .fetch_add(z_bytes_read + idx_meta.bytes_read, Ordering::Relaxed);
 
+            let mime_type = infer_mime_type(&filename).to_string();
+            let file_kind = infer_file_kind(&filename).to_string();
             let entry = CachedArchiveMeta {
                 project: infer_project(&filename).to_string(),
+                mime_type,
+                file_kind,
                 idx_filename: if idx_present {
                     Some(format!("{filename}.idx"))
                 } else {
@@ -690,6 +818,8 @@ impl ZimScanCache {
             archives.push(json!({
                 "filename": meta.filename,
                 "project": meta.project,
+                "mime_type": meta.mime_type,
+                "file_kind": meta.file_kind,
                 "region": meta.region,
                 "title": meta.title,
                 "size_bytes": meta.size_bytes,

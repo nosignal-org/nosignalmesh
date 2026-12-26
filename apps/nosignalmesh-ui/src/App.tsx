@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { LoginModal, PasswordModal } from "@/components/AuthModals";
 import { GuidedDownloads } from "@/components/GuidedDownloads";
+import { ShareFileModal } from "@/components/ShareFileModal";
 import {
   BootstrapStatusCard,
   InventoryCard,
@@ -15,11 +16,13 @@ import {
 import { PreflightDriveBar } from "@/components/PreflightDriveBar";
 import { BrandMark, IconAlert, IconGlobe, IconMap, IconServer, IconShieldCheck } from "@/components/icons";
 import { estimateSidecarBytes, inferIsDuplicatePilot, isCoreViewerPack, PRESET_DEFINITIONS } from "@/lib/catalog";
+import { withDesktopTokenHeaders } from "@/lib/desktopToken";
 import { cn, formatBytes } from "@/lib/utils";
 import type {
   AuthStatus,
   BootstrapStatus,
   GuidedMode,
+  InventoryArchive,
   InventoryPayload,
   LocalCatalogPayload,
   PreflightResult,
@@ -71,6 +74,7 @@ export function App() {
   const [stats, setStats] = useState<StatsPayload | null>(null);
   const [jobs, setJobs] = useState<SyncJob[]>([]);
   const [inventory, setInventory] = useState<InventoryPayload>({ archives: [] });
+  const [shareArchive, setShareArchive] = useState<InventoryArchive | null>(null);
   const [localCatalog, setLocalCatalog] = useState<LocalCatalogPayload | null>(null);
   const [downloadingViewer, setDownloadingViewer] = useState(false);
   const [qrSvg, setQrSvg] = useState("");
@@ -109,9 +113,7 @@ export function App() {
   );
 
   const apiFetch = useCallback(async (url: string, options?: RequestInit) => {
-    const headers: Record<string, string> = {
-      ...(options?.headers as Record<string, string> | undefined),
-    };
+    const headers = withDesktopTokenHeaders(options?.headers);
     if (options?.body && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
@@ -310,7 +312,10 @@ export function App() {
     let active = true;
     (async () => {
       try {
-        const resp = await fetch("/api/mesh/auth/status", { credentials: "same-origin" });
+        const resp = await fetch("/api/mesh/auth/status", {
+          credentials: "same-origin",
+          headers: withDesktopTokenHeaders(),
+        });
         if (resp.ok && active) {
           const data = (await resp.json()) as AuthStatus;
           const trustMode =
@@ -720,6 +725,7 @@ export function App() {
                       await fetch("/api/mesh/auth/logout", {
                         method: "POST",
                         credentials: "same-origin",
+                        headers: withDesktopTokenHeaders(),
                       });
                     } catch {
                       // ignore
@@ -913,6 +919,11 @@ export function App() {
             <InventoryCard
               archives={inventory.archives || []}
               verifiedCount={inventory.verified_count || 0}
+              apiFetch={apiFetch}
+              onShareFile={(arch) => setShareArchive(arch)}
+              onRefreshLive={() => {
+                pollLive();
+              }}
             />
           </div>
 
@@ -969,6 +980,16 @@ export function App() {
           <span>NoSignalMesh embedded local console</span>
         </div>
       </footer>
+
+      <ShareFileModal
+        archive={shareArchive}
+        endpointId={nodeId}
+        apiFetch={apiFetch}
+        onClose={() => setShareArchive(null)}
+        onMetadataSaved={() => {
+          pollLive();
+        }}
+      />
 
       <LoginModal
         open={loginOpen}

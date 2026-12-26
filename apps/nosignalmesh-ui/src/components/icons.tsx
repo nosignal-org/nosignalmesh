@@ -103,3 +103,12 @@ export const IconCopy = (p: IconProps) => (
 export const IconSort = (p: IconProps) => (
   <svg {...base} {...p}><path d="M8 7l4-4 4 4M16 17l-4 4-4-4" /></svg>
 );
+export const IconShare = (p: IconProps) => (
+  <svg {...base} {...p}><circle cx="18" cy="5" r="3" /><circle cx="6" cy="12" r="3" /><circle cx="18" cy="19" r="3" /><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98" /></svg>
+);
+export const IconUpload = (p: IconProps) => (
+  <svg {...base} {...p}><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12" /></svg>
+);
+export const IconLink = (p: IconProps) => (
+  <svg {...base} {...p}><path d="M10 13a5 5 0 007.54.54l3-3a5 5 0 00-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 00-7.54-.54l-3 3a5 5 0 007.07 7.07l1.71-1.71" /></svg>
+);

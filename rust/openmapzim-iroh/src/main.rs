@@ -210,6 +210,24 @@ fn resolve_mdns_advertise_target(
     Some((chosen.port(), explicit_ip))
 }
 
+/// Builds an actionable startup hint when the HTTP listener is loopback-only and no LAN
+/// `--drop-listen` is configured, guiding headless Raspberry Pi / Linux operators to bind
+/// `0.0.0.0:<port>` for LAN console access (with automatic password-protected `auth_required`
+/// login) and mobile mDNS-SD discovery.
+fn format_headless_lan_bind_hint(
+    actual_listen: SocketAddr,
+    drop_actual_listen: Option<SocketAddr>,
+) -> Option<String> {
+    if actual_listen.ip().is_loopback() && drop_actual_listen.is_none() {
+        Some(format!(
+            "Headless Raspberry Pi / Linux LAN hint: HTTP console is bound to loopback {actual_listen} only. Pass `--listen 0.0.0.0:{port}` to reach http://<host-ip>:{port}/mesh/ from another device on your LAN (non-loopback bind automatically enforces password-protected `auth_required` login with a printed one-time bootstrap password and enables mobile mDNS-SD discovery).",
+            port = actual_listen.port()
+        ))
+    } else {
+        None
+    }
+}
+
 fn resolve_default_state_dir_for_os(
     os: &str,
     home: Option<&str>,
@@ -1377,6 +1395,12 @@ async fn main() -> Result<()> {
 
     let (listener, actual_listen) = bind_listen_with_fallback(listen, explicit_listen).await?;
     state.loopback_bound = actual_listen.ip().is_loopback();
+    if state.loopback_bound {
+        state.desktop_embed_token = std::env::var("NOSIGNAL_DESKTOP_EMBED_TOKEN")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| v.len() >= 32);
+    }
 
     let bound_sockets = mesh_router.endpoint.bound_sockets();
     let bound_quic_port = bound_sockets
@@ -1429,6 +1453,9 @@ async fn main() -> Result<()> {
     };
     let app = build_sidecar_router(state.clone());
     tracing::info!("nosignalmesh-node ({site_name}) listening on http://{actual_listen}");
+    if let Some(hint) = format_headless_lan_bind_hint(actual_listen, drop_actual_listen) {
+        tracing::info!("{hint}");
+    }
 
     if let Some(bg_state) = bg_import_state {
         let cat_state = bg_state.clone();
@@ -1641,6 +1668,15 @@ mod tests {
             Some((8095, Some("192.0.2.5".parse().unwrap())))
         );
         assert_eq!(resolve_mdns_advertise_target(true, loop_8094, Some(drop_8095)), None);
+
+        // Headless LAN bind startup hint
+        let hint = format_headless_lan_bind_hint(loop_8094, None)
+            .expect("loopback listener without --drop-listen should emit LAN bind hint");
+        assert!(hint.contains("--listen 0.0.0.0:8094"));
+        assert!(hint.contains("auth_required"));
+        assert!(hint.contains("mDNS-SD"));
+        assert_eq!(format_headless_lan_bind_hint(lan_8094, None), None);
+        assert_eq!(format_headless_lan_bind_hint(loop_8094, Some(drop_8095)), None);
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 Canonical endpoint reference for the consolidated Rust **`nosignalmesh-node`** server (`:8094` HTTP, `:11204/udp` QUIC) and Python **`openmapzim-node`** compatibility layer (`:8093`). All JSON endpoints return `Content-Type: application/json; charset=utf-8` with strict input validation and zero external dependencies.
 
-For operator workflows, storage mount examples, and troubleshooting, see [`NOSIGNALMESH_GUIDE.md`](NOSIGNALMESH_GUIDE.md). For MANET split-plane isolation, mobile biometrics, and air-gapped authentication design, see [`MOBILE_CONTROL_PLANE_SECURITY_SPEC.md`](MOBILE_CONTROL_PLANE_SECURITY_SPEC.md).
+For operator workflows, storage mount examples, and troubleshooting, see [`NOSIGNALMESH_GUIDE.md`](NOSIGNALMESH_GUIDE.md). For an honest architectural comparison with Traditional and Modern BitTorrent (including deliberate non-goals), see [`NOSIGNALMESH_VS_BITTORRENT.md`](NOSIGNALMESH_VS_BITTORRENT.md). For MANET split-plane isolation, mobile biometrics, and air-gapped authentication design, see [`MOBILE_CONTROL_PLANE_SECURITY_SPEC.md`](MOBILE_CONTROL_PLANE_SECURITY_SPEC.md).
 
 ### Split-Listener Mode (`--drop-listen` / `NOSIGNAL_DROP_LISTEN`)
 
@@ -54,7 +54,7 @@ Operator console auth is enabled by default using `<state_dir>/admin_auth.json` 
 | `GET /metrics` | `200` | Prometheus / OpenMetrics exposition (`nosignalmesh_*` counters and gauges, incl. Seed-Gate metrics when enabled). |
 | `GET /api/mesh/health` | `200` | Node readiness, `site_name`, `endpoint_id`, `private_sync_endpoint_id`, `relay_mode`, `network_mode`, `bwprobe_allowed`/`enabled`, `active_swarms`, `seeded_blobs_count`, storage usage. |
 | `GET /api/mesh/summary` | `200` | Aggregated snapshot combining node metadata, `data_shared`, `rate_limits`, `quotas`, `schedules`, `effective_policy`, `storage` (with `disk_free_bytes`, `disk_total_bytes`, `downloads_dir`), `queues`, `bwprobe`, `swarm`, and `slicer_metrics` (when paired). |
-| `GET /api/mesh/stats` | `200` | Detailed byte counters (`wan_*`, `lan_*`, `wan_exempt_lan_bytes`), LEDBAT RTT (`p50`/`p95`, backoff), `P0`–`P2` queues, and swarm stats. |
+| `GET /api/mesh/stats` | `200` | Detailed byte counters (`wan_*`, `lan_*`, `wan_exempt_lan_bytes`), `LedbatState` delay-delta queuing metrics (`p50`/`p95` RTT, rolling `base_rtt_ms`, `queuing_delay_ms`, AIMD backoff), `P0`–`P2` queues, and swarm stats. |
 | `GET /api/mesh/timeseries` | `200` / `422` | Query params: `window=1m\|1h\|1d` (default `1m`), `limit=1..1440` (default `60`). Returns `{ window, bucket_seconds, points: [{ bucket_unix_s, wan_upload_bytes, wan_download_bytes, lan_upload_bytes, lan_download_bytes }], summary: { total_upload_bytes, total_download_bytes, peak_bucket_bytes } }`. |
 | `GET /api/mesh/inventory` | `200` | Header-only cached scan of primary downloads + read-only `extra_scan_dirs`. Each archive includes `filename`, `project`, `region`, `title`, `size_bytes`, `blake3_root`, `chunk_count`, `verified_chunks`, `idx_present`, `idx_bytes`, `idx_tile_count`, `bounds`, `path_role`, `source_dir`, `deletable`, and share ticket. `?refresh=1` forces re-scan. |
 | `GET /api/mesh/storage` | `200` | Stat-only storage summary (`downloads_bytes`, `slicer_cache_bytes`, `mesh_state_bytes`, `pinned_archives_bytes`, `total_consumed_bytes`, `disk_free_bytes`, `disk_total_bytes`, `storage_budget`, `breakdown`). |
@@ -86,7 +86,7 @@ Operator console auth is enabled by default using `<state_dir>/admin_auth.json` 
 
 | Endpoint | Method | Status | Description |
 | :--- | :---: | :---: | :--- |
-| `/api/mesh/config/rate-limits` | `PUT` / `POST` / `PATCH` | `200` / `422` | Partial update: `global_{upload,download}_kib_s`, `per_peer_{upload,download}_kib_s` (`per_peer <= global`), `ledbat_enabled`, `target_rtt_ms` (`10–5000`), `backoff_factor` (`(0, 1)`). |
+| `/api/mesh/config/rate-limits` | `PUT` / `POST` / `PATCH` | `200` / `422` | Partial update: `global_{upload,download}_kib_s` (`0` = uncapped unless queuing backoff activates a temporary dynamic ceiling from observed upload throughput), `per_peer_{upload,download}_kib_s` (`per_peer <= global`), `ledbat_enabled`, `target_rtt_ms` (`10–5000`, target queuing-delay delta `rtt_ms - base_rtt_ms`), `backoff_factor` (`(0, 1)`). |
 | `/api/mesh/config/quotas` | `PUT` / `POST` / `PATCH` | `200` / `422` | `daily_{upload,download}_limit_mib`, `monthly_{upload,download}_limit_gib` (`monthly * 1024 >= daily`), `reset_daily_counters`, `reset_monthly_counters`. |
 | `/api/mesh/config/schedules` | `PUT` / `POST` / `PATCH` | `200` / `422` | `enabled`, `timezone` (IANA), `windows[]` (`off_peak` \| `peak` \| `paused`). Supports overnight wrap-around; rejects same-day overlaps and `paused` with nonzero rates. |
 | `/api/mesh/config/policy` | `PUT` / `POST` / `PATCH` | `200` / `409` / `422` | `relay_mode`, `network_mode`, `lan_mdns_exempt`, `bwprobe_enabled`, `bwprobe_max_duration_s` (`<= 3.0`), `bwprobe_max_bytes` (`<= 8 MiB`). Returns `409` if `bwprobe_enabled: true` in restricted modes. |

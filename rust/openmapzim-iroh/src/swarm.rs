@@ -17,7 +17,7 @@ use iroh_gossip::{api::Event as GossipEvent, proto::TopicId};
 use n0_future::StreamExt;
 use rand::{seq::SliceRandom, thread_rng};
 use serde::{Deserialize, Serialize};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, Id as TaskId, JoinSet};
 
 use crate::{
     blob_store::{align_piece_size, BAO_CHUNK_GROUP_BYTES, DEFAULT_PIECE_SIZE_BYTES},
@@ -370,6 +370,7 @@ pub struct SwarmCoordinator {
     local_pieces: Vec<bool>,
     peers: HashMap<EndpointId, PeerState>,
     endgame_duplicate_bytes: u64,
+    endgame_cancelled_streams: u64,
     phases_visited: Vec<SchedulerPhase>,
     custom_relay_url: Option<String>,
     custom_alpn: Option<String>,
@@ -401,6 +402,7 @@ impl SwarmCoordinator {
             local_pieces: vec![false; num_pieces],
             peers: HashMap::new(),
             endgame_duplicate_bytes: 0,
+            endgame_cancelled_streams: 0,
             phases_visited: Vec::new(),
             custom_relay_url,
             custom_alpn,
@@ -447,6 +449,18 @@ impl SwarmCoordinator {
         if let Some(p) = self.peers.get_mut(&peer_id) {
             p.inflight = p.inflight.saturating_sub(1);
         }
+    }
+
+    pub fn peer_inflight(&self, peer_id: EndpointId) -> usize {
+        self.peers.get(&peer_id).map(|p| p.inflight).unwrap_or(0)
+    }
+
+    pub fn total_peer_inflight(&self) -> usize {
+        self.peers.values().map(|p| p.inflight).sum()
+    }
+
+    pub fn record_endgame_cancelled_stream(&mut self) {
+        self.endgame_cancelled_streams = self.endgame_cancelled_streams.saturating_add(1);
     }
 
     pub fn record_peer_rtt(&mut self, peer_id: EndpointId, rtt_ms: f64) {
@@ -628,7 +642,8 @@ impl SwarmCoordinator {
     /// Endgame straggler work-stealing / hedging: whenever 0 unassigned pieces remain
     /// (even if a slow/relayed peer has pinned multiple in-flight pieces!), immediately
     /// duplicate-assigns the slowest straggler piece onto any healthy idle peer with free
-    /// capacity. First verified response commits; late duplicates are harmlessly ignored.
+    /// capacity. First verified response commits and immediately aborts losing sibling
+    /// in-flight P2P tasks (dropping their QUIC `RecvStream` to emit `STOP_SENDING`).
     #[allow(clippy::too_many_arguments)]
     pub fn next_straggler_hedge_plan(
         &mut self,
@@ -962,6 +977,7 @@ impl SwarmCoordinator {
             piece_rarity_distribution: rarity_dist,
             origin_upload_ratio,
             endgame_duplicate_bytes: self.endgame_duplicate_bytes,
+            endgame_cancelled_streams: self.endgame_cancelled_streams,
             peer_backoff_scores: peer_scores,
             custom_relay_url: self.custom_relay_url.clone(),
             custom_alpn: self.custom_alpn.clone(),
@@ -1048,10 +1064,224 @@ pub struct SwarmTelemetry {
     pub piece_rarity_distribution: BTreeMap<String, usize>,
     pub origin_upload_ratio: f64,
     pub endgame_duplicate_bytes: u64,
+    #[serde(default)]
+    pub endgame_cancelled_streams: u64,
     pub peer_backoff_scores: BTreeMap<String, f64>,
     pub custom_relay_url: Option<String>,
     pub custom_alpn: Option<String>,
     pub active_swarms: usize,
+}
+
+/// Tracks active P2P `JoinSet` tasks and their `AbortHandle`s per `(piece_idx, peer_id)` so
+/// winning completions (from P2P or WebSeed) immediately cancel losing hedged siblings
+/// (dropping their `iroh::endpoint::RecvStream` to emit QUIC `STOP_SENDING`) while keeping
+/// per-peer inflight accounting 100% leak-free even when aborted tasks race with completion.
+#[derive(Debug, Default)]
+struct P2pInflightTracker {
+    handles: HashMap<usize, HashMap<EndpointId, AbortHandle>>,
+    accounted_tasks: HashMap<TaskId, (usize, EndpointId)>,
+    aborted_task_ids: HashSet<TaskId>,
+}
+
+impl P2pInflightTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &mut self,
+        piece_idx: usize,
+        peer_id: EndpointId,
+        handle: AbortHandle,
+        coord: &mut SwarmCoordinator,
+        p2p_inflight: &mut HashSet<usize>,
+        p2p_inflight_peers: &mut HashMap<usize, HashSet<EndpointId>>,
+        p2p_inflight_started: &mut HashMap<usize, std::time::Instant>,
+    ) {
+        let task_id = handle.id();
+        if let Some(prev) = self
+            .handles
+            .entry(piece_idx)
+            .or_default()
+            .insert(peer_id, handle)
+        {
+            let prev_id = prev.id();
+            prev.abort();
+            self.aborted_task_ids.insert(prev_id);
+            if let Some((_, prev_pid)) = self.accounted_tasks.remove(&prev_id) {
+                coord.dec_peer_inflight(prev_pid);
+            }
+        }
+        coord.inc_peer_inflight(peer_id);
+        self.accounted_tasks.insert(task_id, (piece_idx, peer_id));
+        p2p_inflight.insert(piece_idx);
+        p2p_inflight_peers
+            .entry(piece_idx)
+            .or_default()
+            .insert(peer_id);
+        p2p_inflight_started
+            .entry(piece_idx)
+            .or_insert_with(std::time::Instant::now);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_task_finished(
+        &mut self,
+        task_id: TaskId,
+        piece_idx: usize,
+        peer_id: EndpointId,
+        coord: &mut SwarmCoordinator,
+        p2p_inflight: &mut HashSet<usize>,
+        p2p_inflight_peers: &mut HashMap<usize, HashSet<EndpointId>>,
+        p2p_inflight_started: &mut HashMap<usize, std::time::Instant>,
+    ) {
+        // Task finished before cancellation took effect, so it was not cancelled on the wire.
+        self.aborted_task_ids.remove(&task_id);
+        if let Some(by_peer) = self.handles.get_mut(&piece_idx) {
+            if by_peer.get(&peer_id).map(AbortHandle::id) == Some(task_id) {
+                by_peer.remove(&peer_id);
+            }
+            if by_peer.is_empty() {
+                self.handles.remove(&piece_idx);
+            }
+        }
+        if let Some((_, pid)) = self.accounted_tasks.remove(&task_id) {
+            coord.dec_peer_inflight(pid);
+        }
+        let still_has_handle_for_peer = self
+            .handles
+            .get(&piece_idx)
+            .map(|m| m.contains_key(&peer_id))
+            .unwrap_or(false);
+        if !still_has_handle_for_peer {
+            let mut piece_still_inflight = false;
+            if let Some(owners) = p2p_inflight_peers.get_mut(&piece_idx) {
+                owners.remove(&peer_id);
+                piece_still_inflight = !owners.is_empty();
+            }
+            if !piece_still_inflight {
+                p2p_inflight.remove(&piece_idx);
+                p2p_inflight_peers.remove(&piece_idx);
+                p2p_inflight_started.remove(&piece_idx);
+            }
+        }
+    }
+
+    /// Immediately aborts all remaining in-flight P2P sibling tasks for `piece_idx`,
+    /// dropping their `iroh::endpoint::RecvStream` (emitting QUIC `STOP_SENDING`) and
+    /// immediately releasing their peer inflight slots.
+    fn abort_piece(
+        &mut self,
+        piece_idx: usize,
+        coord: &mut SwarmCoordinator,
+        p2p_inflight: &mut HashSet<usize>,
+        p2p_inflight_peers: &mut HashMap<usize, HashSet<EndpointId>>,
+        p2p_inflight_started: &mut HashMap<usize, std::time::Instant>,
+    ) -> usize {
+        let mut aborted = 0usize;
+        if let Some(siblings) = self.handles.remove(&piece_idx) {
+            for (_pid, handle) in siblings {
+                let tid = handle.id();
+                handle.abort();
+                self.aborted_task_ids.insert(tid);
+                if let Some((_, accounted_pid)) = self.accounted_tasks.remove(&tid) {
+                    coord.dec_peer_inflight(accounted_pid);
+                }
+                aborted += 1;
+            }
+        }
+        p2p_inflight.remove(&piece_idx);
+        p2p_inflight_peers.remove(&piece_idx);
+        p2p_inflight_started.remove(&piece_idx);
+        aborted
+    }
+
+    fn on_task_error(
+        &mut self,
+        task_id: TaskId,
+        is_cancelled: bool,
+        coord: &mut SwarmCoordinator,
+        p2p_inflight: &mut HashSet<usize>,
+        p2p_inflight_peers: &mut HashMap<usize, HashSet<EndpointId>>,
+        p2p_inflight_started: &mut HashMap<usize, std::time::Instant>,
+    ) {
+        let was_endgame_abort = self.aborted_task_ids.remove(&task_id);
+        if is_cancelled && was_endgame_abort {
+            coord.record_endgame_cancelled_stream();
+        }
+        if let Some((piece_idx, pid)) = self.accounted_tasks.remove(&task_id) {
+            coord.dec_peer_inflight(pid);
+            if let Some(by_peer) = self.handles.get_mut(&piece_idx) {
+                if by_peer.get(&pid).map(AbortHandle::id) == Some(task_id) {
+                    by_peer.remove(&pid);
+                }
+                if by_peer.is_empty() {
+                    self.handles.remove(&piece_idx);
+                }
+            }
+            let still_has_handle_for_peer = self
+                .handles
+                .get(&piece_idx)
+                .map(|m| m.contains_key(&pid))
+                .unwrap_or(false);
+            if !still_has_handle_for_peer {
+                let mut piece_still_inflight = false;
+                if let Some(owners) = p2p_inflight_peers.get_mut(&piece_idx) {
+                    owners.remove(&pid);
+                    piece_still_inflight = !owners.is_empty();
+                }
+                if !piece_still_inflight {
+                    p2p_inflight.remove(&piece_idx);
+                    p2p_inflight_peers.remove(&piece_idx);
+                    p2p_inflight_started.remove(&piece_idx);
+                }
+            }
+        }
+    }
+
+    fn release_all_remaining(
+        &mut self,
+        coord: &mut SwarmCoordinator,
+        p2p_inflight: &mut HashSet<usize>,
+        p2p_inflight_peers: &mut HashMap<usize, HashSet<EndpointId>>,
+        p2p_inflight_started: &mut HashMap<usize, std::time::Instant>,
+    ) {
+        for (_, siblings) in self.handles.drain() {
+            for (_, h) in siblings {
+                h.abort();
+            }
+        }
+        for (_, (_piece_idx, pid)) in self.accounted_tasks.drain() {
+            coord.dec_peer_inflight(pid);
+        }
+        self.aborted_task_ids.clear();
+        p2p_inflight.clear();
+        p2p_inflight_peers.clear();
+        p2p_inflight_started.clear();
+    }
+}
+
+fn abort_satisfied_webseed_tasks(
+    ws_handles: &mut HashMap<TaskId, (usize, usize, AbortHandle)>,
+    ws_inflight: &mut HashSet<usize>,
+    local_pieces: &[bool],
+) -> usize {
+    let satisfied_ids: Vec<TaskId> = ws_handles
+        .iter()
+        .filter_map(|(&tid, &(start_p, end_p, _))| {
+            let all_done = (start_p..=end_p)
+                .all(|p| local_pieces.get(p).copied().unwrap_or(false));
+            all_done.then_some(tid)
+        })
+        .collect();
+    let mut aborted = 0usize;
+    for tid in satisfied_ids {
+        if let Some((start_p, end_p, handle)) = ws_handles.remove(&tid) {
+            handle.abort();
+            for p_idx in start_p..=end_p {
+                ws_inflight.remove(&p_idx);
+            }
+            aborted += 1;
+        }
+    }
+    aborted
 }
 
 /// Optional BEP-19 concurrent HTTP Range WebSeed source running alongside P2P QUIC workers.
@@ -1523,27 +1753,34 @@ pub async fn download_hybrid_swarm_blob_with_progress(
     }
 
     let full_bits = vec![true; coord.num_pieces];
-    for (p, is_rel) in peers.into_iter().zip(initial_relayed_flags.into_iter()) {
+    for (p, is_rel) in peers.into_iter().zip(initial_relayed_flags) {
         let pid = p.id;
         coord.upsert_peer_bitfield(p, full_bits.clone());
         coord.mark_peer_relayed(pid, is_rel);
     }
 
-    let mut p2p_inflight: HashSet<usize> = HashSet::new();
-    let mut p2p_inflight_peers: HashMap<usize, HashSet<EndpointId>> = HashMap::new();
-    let mut p2p_inflight_started: HashMap<usize, std::time::Instant> = HashMap::new();
-    let mut ws_inflight: HashSet<usize> = HashSet::new();
-    let mut p2p_set: JoinSet<(
+    type P2pTaskOutput = (
+        TaskId,
         usize,
         EndpointId,
         std::time::Instant,
         Result<(u64, usize, String, Option<f64>)>,
-    )> = JoinSet::new();
-    let mut ws_set: JoinSet<(
+    );
+    type WsTaskOutput = (
+        TaskId,
         usize,
         usize,
         std::result::Result<(u64, usize), (Option<reqwest::StatusCode>, anyhow::Error)>,
-    )> = JoinSet::new();
+    );
+
+    let mut p2p_inflight: HashSet<usize> = HashSet::new();
+    let mut p2p_inflight_peers: HashMap<usize, HashSet<EndpointId>> = HashMap::new();
+    let mut p2p_inflight_started: HashMap<usize, std::time::Instant> = HashMap::new();
+    let mut p2p_tracker = P2pInflightTracker::default();
+    let mut ws_inflight: HashSet<usize> = HashSet::new();
+    let mut ws_handles: HashMap<TaskId, (usize, usize, AbortHandle)> = HashMap::new();
+    let mut p2p_set: JoinSet<P2pTaskOutput> = JoinSet::new();
+    let mut ws_set: JoinSet<WsTaskOutput> = JoinSet::new();
 
     let http_client = crate::bootstrap_client::build_streaming_tls_http_client(
         Duration::from_secs(15),
@@ -1675,9 +1912,6 @@ pub async fn download_hybrid_swarm_blob_with_progress(
             cfg.endgame_hedge_peers,
         ) {
             combined_inflight.insert(piece_idx);
-            p2p_inflight.insert(piece_idx);
-            let now_inst = std::time::Instant::now();
-            p2p_inflight_started.entry(piece_idx).or_insert(now_inst);
             let (offset, len) = coord.piece_byte_range(piece_idx);
             if phase == SchedulerPhase::Endgame && target_peers.len() >= 2 {
                 for p in target_peers.iter().take(cfg.endgame_hedge_peers.max(2)) {
@@ -1686,9 +1920,8 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                     let r = router.clone();
                     let prio = cfg.priority;
                     let hb = last_p2p_progress_ms.clone();
-                    coord.inc_peer_inflight(pid);
-                    p2p_inflight_peers.entry(piece_idx).or_default().insert(pid);
-                    p2p_set.spawn(async move {
+                    let handle = p2p_set.spawn(async move {
+                        let task_id = tokio::task::id();
                         let piece_t0 = std::time::Instant::now();
                         let res = r
                             .fetch_verified_bao_range_detailed_with_progress(
@@ -1700,8 +1933,17 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                                 Some((t_start, hb)),
                             )
                             .await;
-                        (piece_idx, pid, piece_t0, res)
+                        (task_id, piece_idx, pid, piece_t0, res)
                     });
+                    p2p_tracker.register(
+                        piece_idx,
+                        pid,
+                        handle,
+                        &mut coord,
+                        &mut p2p_inflight,
+                        &mut p2p_inflight_peers,
+                        &mut p2p_inflight_started,
+                    );
                 }
                 break;
             } else {
@@ -1710,9 +1952,8 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                 let r = router.clone();
                 let prio = cfg.priority;
                 let hb = last_p2p_progress_ms.clone();
-                coord.inc_peer_inflight(pid);
-                p2p_inflight_peers.entry(piece_idx).or_default().insert(pid);
-                p2p_set.spawn(async move {
+                let handle = p2p_set.spawn(async move {
+                    let task_id = tokio::task::id();
                     let piece_t0 = std::time::Instant::now();
                     let res = r
                         .fetch_verified_bao_range_detailed_with_progress(
@@ -1724,8 +1965,17 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                             Some((t_start, hb)),
                         )
                         .await;
-                    (piece_idx, pid, piece_t0, res)
+                    (task_id, piece_idx, pid, piece_t0, res)
                 });
+                p2p_tracker.register(
+                    piece_idx,
+                    pid,
+                    handle,
+                    &mut coord,
+                    &mut p2p_inflight,
+                    &mut p2p_inflight_peers,
+                    &mut p2p_inflight_started,
+                );
             }
         }
 
@@ -1745,10 +1995,8 @@ pub async fn download_hybrid_swarm_blob_with_progress(
             let r = router.clone();
             let prio = cfg.priority;
             let hb = last_p2p_progress_ms.clone();
-            coord.inc_peer_inflight(pid);
-            p2p_inflight.insert(piece_idx);
-            p2p_inflight_peers.entry(piece_idx).or_default().insert(pid);
-            p2p_set.spawn(async move {
+            let handle = p2p_set.spawn(async move {
+                let task_id = tokio::task::id();
                 let piece_t0 = std::time::Instant::now();
                 let res = r
                     .fetch_verified_bao_range_detailed_with_progress(
@@ -1760,8 +2008,17 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                         Some((t_start, hb)),
                     )
                     .await;
-                (piece_idx, pid, piece_t0, res)
+                (task_id, piece_idx, pid, piece_t0, res)
             });
+            p2p_tracker.register(
+                piece_idx,
+                pid,
+                handle,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
         }
 
         if ws_active && ws_set.len() < ws_max_streams {
@@ -1788,7 +2045,8 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                     let hb = last_ws_progress_ms.clone();
                     let sb = ws_streamed_bytes.clone();
                     let ps = progress_sink.clone();
-                    ws_set.spawn(async move {
+                    let ws_handle = ws_set.spawn(async move {
+                        let task_id = tokio::task::id();
                         let res = fetch_webseed_coalesced_range(
                             &cl,
                             &bs,
@@ -1804,8 +2062,9 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                             ps,
                         )
                         .await;
-                        (start_p, end_p, res)
+                        (task_id, start_p, end_p, res)
                     });
+                    ws_handles.insert(ws_handle.id(), (start_p, end_p, ws_handle));
                 }
             }
         }
@@ -1834,51 +2093,200 @@ pub async fn download_hybrid_swarm_blob_with_progress(
 
         tokio::select! {
             Some(joined) = p2p_set.join_next(), if !p2p_set.is_empty() => {
-                if let Ok((piece_idx, pid, piece_t0, outcome)) = joined {
-                    coord.dec_peer_inflight(pid);
-                    let mut piece_still_inflight = false;
-                    if let Some(owners) = p2p_inflight_peers.get_mut(&piece_idx) {
-                        owners.remove(&pid);
-                        piece_still_inflight = !owners.is_empty();
-                    }
-                    if !piece_still_inflight {
-                        p2p_inflight.remove(&piece_idx);
-                        p2p_inflight_peers.remove(&piece_idx);
-                        p2p_inflight_started.remove(&piece_idx);
-                    }
-                    match outcome {
-                        Ok((_sz, _groups, path_kind, rtt_ms)) => {
-                            let was_done = coord.local_pieces.get(piece_idx).copied().unwrap_or(false);
-                            let (_, len) = coord.piece_byte_range(piece_idx);
-                            coord.record_peer_transfer_sample(
-                                pid,
-                                &path_kind,
-                                len,
-                                piece_t0.elapsed().as_secs_f64(),
-                            );
-                            if was_done {
-                                coord.endgame_duplicate_bytes = coord.endgame_duplicate_bytes.saturating_add(len);
-                            } else {
-                                consecutive_failures = 0;
-                                last_progress_at = std::time::Instant::now();
-                                p2p_inflight.remove(&piece_idx);
-                                p2p_inflight_peers.remove(&piece_idx);
-                                p2p_inflight_started.remove(&piece_idx);
-                                coord.mark_local_have(piece_idx, Some(pid), len);
-                                bytes_downloaded_this_job += len;
-                                *peer_contribs.entry(pid.to_string()).or_insert(0) += len;
-                                path_kinds_set.insert(path_kind);
-                                if let Some(rtt) = rtt_ms {
-                                    last_rtt_ms = Some(rtt);
-                                    coord.record_peer_rtt(pid, rtt);
-                                }
-                                if let Some(ref tx) = gossip_tx {
-                                    let have_msg = SwarmGossipMessage::Have {
-                                        peer_id: router.endpoint.id(),
+                match joined {
+                    Ok((task_id, piece_idx, pid, piece_t0, outcome)) => {
+                        p2p_tracker.on_task_finished(
+                            task_id,
+                            piece_idx,
+                            pid,
+                            &mut coord,
+                            &mut p2p_inflight,
+                            &mut p2p_inflight_peers,
+                            &mut p2p_inflight_started,
+                        );
+                        match outcome {
+                            Ok((_sz, _groups, path_kind, rtt_ms)) => {
+                                let was_done = coord.local_pieces.get(piece_idx).copied().unwrap_or(false);
+                                let (_, len) = coord.piece_byte_range(piece_idx);
+                                coord.record_peer_transfer_sample(
+                                    pid,
+                                    &path_kind,
+                                    len,
+                                    piece_t0.elapsed().as_secs_f64(),
+                                );
+                                if was_done {
+                                    coord.endgame_duplicate_bytes = coord.endgame_duplicate_bytes.saturating_add(len);
+                                } else {
+                                    consecutive_failures = 0;
+                                    last_progress_at = std::time::Instant::now();
+                                    // Immediately abort all losing in-flight sibling P2P tasks for this
+                                    // piece (dropping their QUIC RecvStream emits STOP_SENDING).
+                                    p2p_tracker.abort_piece(
                                         piece_idx,
-                                    };
-                                    if let Ok(encoded) = serde_json::to_vec(&have_msg) {
-                                        let _ = tx.broadcast(Bytes::from(encoded)).await;
+                                        &mut coord,
+                                        &mut p2p_inflight,
+                                        &mut p2p_inflight_peers,
+                                        &mut p2p_inflight_started,
+                                    );
+                                    coord.mark_local_have(piece_idx, Some(pid), len);
+                                    abort_satisfied_webseed_tasks(
+                                        &mut ws_handles,
+                                        &mut ws_inflight,
+                                        &coord.local_pieces,
+                                    );
+                                    bytes_downloaded_this_job += len;
+                                    *peer_contribs.entry(pid.to_string()).or_insert(0) += len;
+                                    path_kinds_set.insert(path_kind);
+                                    if let Some(rtt) = rtt_ms {
+                                        last_rtt_ms = Some(rtt);
+                                        coord.record_peer_rtt(pid, rtt);
+                                    }
+                                    if let Some(ref tx) = gossip_tx {
+                                        let have_msg = SwarmGossipMessage::Have {
+                                            peer_id: router.endpoint.id(),
+                                            piece_idx,
+                                        };
+                                        if let Ok(encoded) = serde_json::to_vec(&have_msg) {
+                                            let _ = tx.broadcast(Bytes::from(encoded)).await;
+                                        }
+                                    }
+                                    update_job_progress(
+                                        &progress_sink,
+                                        &coord,
+                                        bytes_downloaded_this_job,
+                                        &peer_contribs,
+                                        &path_kinds_set,
+                                        last_rtt_ms,
+                                        t_start,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                consecutive_failures += 1;
+                                let msg = e.to_string();
+                                last_error_msg = Some(msg.clone());
+                                coord.record_peer_failure(pid);
+                                router.invalidate_peer_connection(pid).await;
+                                let refreshed = discovery.discover_peers(root).await;
+                                for rp in refreshed {
+                                    router.register_peer(rp.clone());
+                                    coord.upsert_peer_bitfield(rp, full_bits.clone());
+                                }
+                                let local_terminal = msg.contains("local 429 QUOTA_EXHAUSTED")
+                                    || msg.contains("local 503 SCHEDULE_PAUSED");
+                                if local_terminal {
+                                    p2p_set.abort_all();
+                                    ws_set.abort_all();
+                                    p2p_tracker.release_all_remaining(
+                                        &mut coord,
+                                        &mut p2p_inflight,
+                                        &mut p2p_inflight_peers,
+                                        &mut p2p_inflight_started,
+                                    );
+                                    ws_handles.clear();
+                                    ws_inflight.clear();
+                                    drop(gossip_tx);
+                                    drop(gossip_rx);
+                                    bail!(msg);
+                                }
+                                if !ws_active && consecutive_failures >= coord.peers.len().max(1) * 4 {
+                                    // Drain any already-in-flight valid piece responses so verified chunks
+                                    // are preserved on disk for seamless resume after 429/503/network errors.
+                                    while let Ok(Some(joined_drain)) =
+                                        tokio::time::timeout(Duration::from_millis(500), p2p_set.join_next()).await
+                                    {
+                                        match joined_drain {
+                                            Ok((d_tid, d_idx, d_pid, _dt0, d_out)) => {
+                                                p2p_tracker.on_task_finished(
+                                                    d_tid,
+                                                    d_idx,
+                                                    d_pid,
+                                                    &mut coord,
+                                                    &mut p2p_inflight,
+                                                    &mut p2p_inflight_peers,
+                                                    &mut p2p_inflight_started,
+                                                );
+                                                if d_out.is_ok() {
+                                                    let (_, len) = coord.piece_byte_range(d_idx);
+                                                    if !coord.local_pieces.get(d_idx).copied().unwrap_or(false) {
+                                                        p2p_tracker.abort_piece(
+                                                            d_idx,
+                                                            &mut coord,
+                                                            &mut p2p_inflight,
+                                                            &mut p2p_inflight_peers,
+                                                            &mut p2p_inflight_started,
+                                                        );
+                                                        coord.mark_local_have(d_idx, Some(d_pid), len);
+                                                    }
+                                                }
+                                            }
+                                            Err(join_err) => {
+                                                p2p_tracker.on_task_error(
+                                                    join_err.id(),
+                                                    join_err.is_cancelled(),
+                                                    &mut coord,
+                                                    &mut p2p_inflight,
+                                                    &mut p2p_inflight_peers,
+                                                    &mut p2p_inflight_started,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    p2p_set.abort_all();
+                                    p2p_tracker.release_all_remaining(
+                                        &mut coord,
+                                        &mut p2p_inflight,
+                                        &mut p2p_inflight_peers,
+                                        &mut p2p_inflight_started,
+                                    );
+                                    drop(gossip_tx);
+                                    drop(gossip_rx);
+                                    bail!(msg);
+                                }
+                            }
+                        }
+                    }
+                    Err(join_err) => {
+                        p2p_tracker.on_task_error(
+                            join_err.id(),
+                            join_err.is_cancelled(),
+                            &mut coord,
+                            &mut p2p_inflight,
+                            &mut p2p_inflight_peers,
+                            &mut p2p_inflight_started,
+                        );
+                    }
+                }
+            }
+            Some(joined) = ws_set.join_next(), if !ws_set.is_empty() => {
+                match joined {
+                    Ok((ws_tid, start_p, end_p, outcome)) => {
+                        ws_handles.remove(&ws_tid);
+                        for p_idx in start_p..=end_p {
+                            ws_inflight.remove(&p_idx);
+                        }
+                        match outcome {
+                            Ok((rx_bytes, _vg)) => {
+                                ws_failures = 0;
+                                last_progress_at = std::time::Instant::now();
+                                if !ws_outboard_ready {
+                                    ws_used_unverified_raw = true;
+                                }
+                                bytes_downloaded_this_job += rx_bytes;
+                                *peer_contribs.entry("webseed_http".to_string()).or_insert(0) += rx_bytes;
+                                path_kinds_set.insert("http_range_webseed".to_string());
+                                for p_idx in start_p..=end_p {
+                                    if !coord.local_pieces[p_idx] {
+                                        // Abort any redundant in-flight P2P tasks covering this piece.
+                                        p2p_tracker.abort_piece(
+                                            p_idx,
+                                            &mut coord,
+                                            &mut p2p_inflight,
+                                            &mut p2p_inflight_peers,
+                                            &mut p2p_inflight_started,
+                                        );
+                                        let (_, plen) = coord.piece_byte_range(p_idx);
+                                        coord.mark_local_have(p_idx, None, plen);
                                     }
                                 }
                                 update_job_progress(
@@ -1891,94 +2299,24 @@ pub async fn download_hybrid_swarm_blob_with_progress(
                                     t_start,
                                 );
                             }
-                        }
-                        Err(e) => {
-                            consecutive_failures += 1;
-                            let msg = e.to_string();
-                            last_error_msg = Some(msg.clone());
-                            coord.record_peer_failure(pid);
-                            router.invalidate_peer_connection(pid).await;
-                            let refreshed = discovery.discover_peers(root).await;
-                            for rp in refreshed {
-                                router.register_peer(rp.clone());
-                                coord.upsert_peer_bitfield(rp, full_bits.clone());
-                            }
-                            let local_terminal = msg.contains("local 429 QUOTA_EXHAUSTED")
-                                || msg.contains("local 503 SCHEDULE_PAUSED");
-                            if local_terminal {
-                                p2p_set.abort_all();
-                                ws_set.abort_all();
-                                drop(gossip_tx);
-                                drop(gossip_rx);
-                                bail!(msg);
-                            }
-                            if !ws_active && consecutive_failures >= coord.peers.len().max(1) * 4 {
-                                // Drain any already-in-flight valid piece responses so verified chunks
-                                // are preserved on disk for seamless resume after 429/503/network errors.
-                                while let Ok(Some(Ok((d_idx, d_pid, _dt0, d_out)))) =
-                                    tokio::time::timeout(Duration::from_millis(500), p2p_set.join_next()).await
+                            Err((status_opt, e)) => {
+                                ws_failures += 1;
+                                last_error_msg = Some(e.to_string());
+                                if status_opt == Some(reqwest::StatusCode::FORBIDDEN)
+                                    && webseed.as_ref().and_then(|w| w.seed_gate_url.as_ref()).is_some()
                                 {
-                                    coord.dec_peer_inflight(d_pid);
-                                    p2p_inflight.remove(&d_idx);
-                                    p2p_inflight_peers.remove(&d_idx);
-                                    p2p_inflight_started.remove(&d_idx);
-                                    if let Ok((_, _, _, _)) = d_out {
-                                        let (_, len) = coord.piece_byte_range(d_idx);
-                                        if !coord.local_pieces.get(d_idx).copied().unwrap_or(false) {
-                                            coord.mark_local_have(d_idx, Some(d_pid), len);
-                                        }
-                                    }
+                                    ws_needs_lease = true;
+                                } else if ws_failures >= 3 {
+                                    tracing::warn!("Disabling WebSeed after {ws_failures} errors: {e}");
+                                    ws_active = false;
                                 }
-                                p2p_set.abort_all();
-                                drop(gossip_tx);
-                                drop(gossip_rx);
-                                bail!(msg);
                             }
                         }
                     }
-                }
-            }
-            Some(joined) = ws_set.join_next(), if !ws_set.is_empty() => {
-                if let Ok((start_p, end_p, outcome)) = joined {
-                    for p_idx in start_p..=end_p {
-                        ws_inflight.remove(&p_idx);
-                    }
-                    match outcome {
-                        Ok((rx_bytes, _vg)) => {
-                            ws_failures = 0;
-                            last_progress_at = std::time::Instant::now();
-                            if !ws_outboard_ready {
-                                ws_used_unverified_raw = true;
-                            }
-                            bytes_downloaded_this_job += rx_bytes;
-                            *peer_contribs.entry("webseed_http".to_string()).or_insert(0) += rx_bytes;
-                            path_kinds_set.insert("http_range_webseed".to_string());
+                    Err(join_err) => {
+                        if let Some((start_p, end_p, _)) = ws_handles.remove(&join_err.id()) {
                             for p_idx in start_p..=end_p {
-                                if !coord.local_pieces[p_idx] {
-                                    let (_, plen) = coord.piece_byte_range(p_idx);
-                                    coord.mark_local_have(p_idx, None, plen);
-                                }
-                            }
-                            update_job_progress(
-                                &progress_sink,
-                                &coord,
-                                bytes_downloaded_this_job,
-                                &peer_contribs,
-                                &path_kinds_set,
-                                last_rtt_ms,
-                                t_start,
-                            );
-                        }
-                        Err((status_opt, e)) => {
-                            ws_failures += 1;
-                            last_error_msg = Some(e.to_string());
-                            if status_opt == Some(reqwest::StatusCode::FORBIDDEN)
-                                && webseed.as_ref().and_then(|w| w.seed_gate_url.as_ref()).is_some()
-                            {
-                                ws_needs_lease = true;
-                            } else if ws_failures >= 3 {
-                                tracing::warn!("Disabling WebSeed after {ws_failures} errors: {e}");
-                                ws_active = false;
+                                ws_inflight.remove(&p_idx);
                             }
                         }
                     }
@@ -2033,6 +2371,56 @@ pub async fn download_hybrid_swarm_blob_with_progress(
 
     p2p_set.abort_all();
     ws_set.abort_all();
+
+    // Drain aborted P2P tasks so every losing QUIC `RecvStream` is dropped immediately
+    // (emitting `STOP_SENDING`), every `JoinError::is_cancelled()` increments
+    // `endgame_cancelled_streams`, and all peer inflight counters settle cleanly to 0.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !p2p_set.is_empty() {
+        let rem = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, p2p_set.join_next()).await {
+            Ok(Some(Ok((task_id, piece_idx, pid, _piece_t0, outcome)))) => {
+                p2p_tracker.on_task_finished(
+                    task_id,
+                    piece_idx,
+                    pid,
+                    &mut coord,
+                    &mut p2p_inflight,
+                    &mut p2p_inflight_peers,
+                    &mut p2p_inflight_started,
+                );
+                if outcome.is_ok()
+                    && coord.local_pieces.get(piece_idx).copied().unwrap_or(false)
+                {
+                    let (_, len) = coord.piece_byte_range(piece_idx);
+                    coord.endgame_duplicate_bytes =
+                        coord.endgame_duplicate_bytes.saturating_add(len);
+                }
+            }
+            Ok(Some(Err(join_err))) => {
+                p2p_tracker.on_task_error(
+                    join_err.id(),
+                    join_err.is_cancelled(),
+                    &mut coord,
+                    &mut p2p_inflight,
+                    &mut p2p_inflight_peers,
+                    &mut p2p_inflight_started,
+                );
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    p2p_tracker.release_all_remaining(
+        &mut coord,
+        &mut p2p_inflight,
+        &mut p2p_inflight_peers,
+        &mut p2p_inflight_started,
+    );
+    ws_handles.clear();
+    ws_inflight.clear();
     drop(gossip_tx);
     drop(gossip_rx);
 
@@ -2592,6 +2980,7 @@ fn coalesce_missing_groups_to_spans(
 /// If `outboard_url` returns `200 OK`, verifies every span immediately against `.outboard` (`UP-09`);
 /// if `outboard_url` is `None` or returns `404`, falls back to `write_raw_range_unverified` +
 /// `finalize_and_verify_raw` once all bytes are present.
+#[allow(clippy::too_many_arguments)]
 pub async fn pull_http_range_with_outboard_fallback(
     client: &reqwest::Client,
     blob_store: &crate::blob_store::BlobStore,
@@ -2736,8 +3125,8 @@ mod tests {
 
         coord.upsert_peer_bitfield(EndpointAddr::new(origin), vec![true; 25]);
         let mut b_bits = vec![false; 25];
-        for i in 0..20 {
-            b_bits[i] = true;
+        for bit in b_bits.iter_mut().take(20) {
+            *bit = true;
         }
         coord.upsert_peer_bitfield(EndpointAddr::new(peer_b), b_bits);
 
@@ -3919,5 +4308,500 @@ mod tests {
             coord.mark_local_have(p, Some(fast_direct), piece_size as u64);
         }
         assert_eq!(coord.current_phase(), SchedulerPhase::Complete);
+    }
+
+    #[tokio::test]
+    async fn endgame_abort_cancels_losing_siblings_immediately_and_zeroes_inflight() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use tokio::sync::Notify;
+
+        struct DropFlag {
+            dropped: Arc<AtomicBool>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.dropped.store(true, AtomicOrdering::SeqCst);
+                self.notify.notify_waiters();
+            }
+        }
+
+        let root = [0x42u8; 32];
+        let piece_size = 64 * 1024;
+        let total_size = (2 * piece_size) as u64;
+        let mut coord = SwarmCoordinator::new(root, total_size, piece_size, 0.05, None, None, None);
+
+        let peer_fast = iroh::SecretKey::generate().public();
+        let peer_slow_1 = iroh::SecretKey::generate().public();
+        let peer_slow_2 = iroh::SecretKey::generate().public();
+        for p in [peer_fast, peer_slow_1, peer_slow_2] {
+            coord.upsert_peer_bitfield(EndpointAddr::new(p), vec![true; 2]);
+        }
+
+        let mut p2p_inflight: HashSet<usize> = HashSet::new();
+        let mut p2p_inflight_peers: HashMap<usize, HashSet<EndpointId>> = HashMap::new();
+        let mut p2p_inflight_started: HashMap<usize, std::time::Instant> = HashMap::new();
+        let mut tracker = P2pInflightTracker::default();
+        let mut set: JoinSet<(TaskId, usize, EndpointId)> = JoinSet::new();
+
+        let slow1_dropped = Arc::new(AtomicBool::new(false));
+        let slow1_completed = Arc::new(AtomicBool::new(false));
+        let slow1_notify = Arc::new(Notify::new());
+
+        let slow2_dropped = Arc::new(AtomicBool::new(false));
+        let slow2_completed = Arc::new(AtomicBool::new(false));
+        let slow2_notify = Arc::new(Notify::new());
+
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let release_fast = Arc::new(Notify::new());
+        let release_piece1 = Arc::new(Notify::new());
+
+        // Spawn 3 hedged siblings for piece 0 (fast + 2 stalled slow siblings).
+        {
+            let rf = release_fast.clone();
+            let h_fast = set.spawn(async move {
+                rf.notified().await;
+                (tokio::task::id(), 0usize, peer_fast)
+            });
+            tracker.register(
+                0,
+                peer_fast,
+                h_fast,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        {
+            let d = slow1_dropped.clone();
+            let c = slow1_completed.clone();
+            let n = slow1_notify.clone();
+            let stx = started_tx.clone();
+            let h_s1 = set.spawn(async move {
+                let _guard = DropFlag {
+                    dropped: d,
+                    notify: n,
+                };
+                let _ = stx.send(()).await;
+                std::future::pending::<()>().await;
+                c.store(true, AtomicOrdering::SeqCst);
+                (tokio::task::id(), 0usize, peer_slow_1)
+            });
+            tracker.register(
+                0,
+                peer_slow_1,
+                h_s1,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        {
+            let d = slow2_dropped.clone();
+            let c = slow2_completed.clone();
+            let n = slow2_notify.clone();
+            let stx = started_tx.clone();
+            let h_s2 = set.spawn(async move {
+                let _guard = DropFlag {
+                    dropped: d,
+                    notify: n,
+                };
+                let _ = stx.send(()).await;
+                std::future::pending::<()>().await;
+                c.store(true, AtomicOrdering::SeqCst);
+                (tokio::task::id(), 0usize, peer_slow_2)
+            });
+            tracker.register(
+                0,
+                peer_slow_2,
+                h_s2,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        // Also spawn piece 1 on peer_slow_1 so we prove aborting piece 0 does NOT corrupt piece 1's slot.
+        {
+            let rel = release_piece1.clone();
+            let h_p1 = set.spawn(async move {
+                rel.notified().await;
+                (tokio::task::id(), 1usize, peer_slow_1)
+            });
+            tracker.register(
+                1,
+                peer_slow_1,
+                h_p1,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        // Ensure both slow siblings have actively entered their in-flight wait before fast wins.
+        let _ = started_rx.recv().await;
+        let _ = started_rx.recv().await;
+        release_fast.notify_one();
+
+        assert_eq!(coord.peer_inflight(peer_fast), 1);
+        assert_eq!(coord.peer_inflight(peer_slow_1), 2);
+        assert_eq!(coord.peer_inflight(peer_slow_2), 1);
+
+        // Fast sibling wins piece 0.
+        let (tid, p_idx, pid) = set.join_next().await.unwrap().unwrap();
+        assert_eq!((p_idx, pid), (0, peer_fast));
+        tracker.on_task_finished(
+            tid,
+            p_idx,
+            pid,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        let aborted_cnt = tracker.abort_piece(
+            0,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        assert_eq!(aborted_cnt, 2);
+        coord.mark_local_have(0, Some(peer_fast), piece_size as u64);
+
+        // Slots for piece 0 are released immediately while piece 1 on peer_slow_1 remains accounted!
+        assert_eq!(coord.peer_inflight(peer_fast), 0);
+        assert_eq!(coord.peer_inflight(peer_slow_1), 1);
+        assert_eq!(coord.peer_inflight(peer_slow_2), 0);
+        assert!(!p2p_inflight.contains(&0));
+        assert!(p2p_inflight.contains(&1));
+
+        // Drain the 2 cancelled tasks and verify both drop guards fired without completing.
+        let mut cancelled_observed = 0usize;
+        while cancelled_observed < 2 {
+            let res = tokio::time::timeout(Duration::from_secs(2), set.join_next())
+                .await
+                .expect("aborted sibling tasks must resolve immediately")
+                .unwrap();
+            let err = res.expect_err("losing hedged siblings must resolve as JoinError::is_cancelled()");
+            assert!(err.is_cancelled());
+            tracker.on_task_error(
+                err.id(),
+                err.is_cancelled(),
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+            cancelled_observed += 1;
+        }
+        assert!(slow1_dropped.load(AtomicOrdering::SeqCst));
+        assert!(slow2_dropped.load(AtomicOrdering::SeqCst));
+        assert!(!slow1_completed.load(AtomicOrdering::SeqCst));
+        assert!(!slow2_completed.load(AtomicOrdering::SeqCst));
+
+        // Complete piece 1 and confirm exact zero inflight across all peers.
+        release_piece1.notify_one();
+        let (tid1, p1_idx, p1_pid) = set.join_next().await.unwrap().unwrap();
+        tracker.on_task_finished(
+            tid1,
+            p1_idx,
+            p1_pid,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        coord.mark_local_have(1, Some(p1_pid), piece_size as u64);
+
+        assert_eq!(coord.total_peer_inflight(), 0);
+        assert!(p2p_inflight.is_empty());
+        assert!(p2p_inflight_peers.is_empty());
+        assert!(p2p_inflight_started.is_empty());
+        let tel = coord.telemetry(1);
+        assert_eq!(tel.endgame_cancelled_streams, 2);
+        assert_eq!(tel.endgame_duplicate_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn endgame_abort_race_with_already_completed_sibling_never_double_decrements_inflight() {
+        use tokio::sync::Notify;
+
+        let root = [0x55u8; 32];
+        let piece_size = 64 * 1024;
+        let total_size = (2 * piece_size) as u64;
+        let mut coord = SwarmCoordinator::new(root, total_size, piece_size, 0.05, None, None, None);
+
+        let peer_a = iroh::SecretKey::generate().public();
+        let peer_b = iroh::SecretKey::generate().public();
+        coord.upsert_peer_bitfield(EndpointAddr::new(peer_a), vec![true; 2]);
+        coord.upsert_peer_bitfield(EndpointAddr::new(peer_b), vec![true; 2]);
+
+        let mut p2p_inflight: HashSet<usize> = HashSet::new();
+        let mut p2p_inflight_peers: HashMap<usize, HashSet<EndpointId>> = HashMap::new();
+        let mut p2p_inflight_started: HashMap<usize, std::time::Instant> = HashMap::new();
+        let mut tracker = P2pInflightTracker::default();
+        let mut set: JoinSet<(TaskId, usize, EndpointId)> = JoinSet::new();
+
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<EndpointId>(2);
+        let hold_piece1 = Arc::new(Notify::new());
+
+        // Both peer_a and peer_b finish piece 0 BEFORE we poll JoinSet (simulating microsecond race).
+        for pid in [peer_a, peer_b] {
+            let tx = done_tx.clone();
+            let h = set.spawn(async move {
+                let tid = tokio::task::id();
+                let _ = tx.send(pid).await;
+                (tid, 0usize, pid)
+            });
+            tracker.register(
+                0,
+                pid,
+                h,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        // peer_b also holds piece 1 in flight -> peer_b inflight == 2.
+        {
+            let hold = hold_piece1.clone();
+            let h = set.spawn(async move {
+                hold.notified().await;
+                (tokio::task::id(), 1usize, peer_b)
+            });
+            tracker.register(
+                1,
+                peer_b,
+                h,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+
+        // Wait until BOTH piece-0 tasks have completed and yielded back into the runtime.
+        let _ = done_rx.recv().await;
+        let _ = done_rx.recv().await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(coord.peer_inflight(peer_a), 1);
+        assert_eq!(coord.peer_inflight(peer_b), 2);
+
+        // Pop first completion for piece 0 -> commit -> abort sibling (which already finished!).
+        let (tid_first, p_first, pid_first) = set.join_next().await.unwrap().unwrap();
+        assert_eq!(p_first, 0);
+        tracker.on_task_finished(
+            tid_first,
+            p_first,
+            pid_first,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        tracker.abort_piece(
+            0,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        coord.mark_local_have(0, Some(pid_first), piece_size as u64);
+
+        // peer_b must have inflight == 1 (only piece 1), peer_a == 0.
+        assert_eq!(coord.peer_inflight(peer_a), 0);
+        assert_eq!(coord.peer_inflight(peer_b), 1);
+
+        // Pop the racing sibling from JoinSet: it may arrive as Ok(...) (finished before abort)
+        // or Err(cancelled) if runtime scheduled abort first. Either way, peer_b MUST stay == 1!
+        let second = set.join_next().await.unwrap();
+        match second {
+            Ok((tid_sec, p_sec, pid_sec)) => {
+                assert_eq!(p_sec, 0);
+                tracker.on_task_finished(
+                    tid_sec,
+                    p_sec,
+                    pid_sec,
+                    &mut coord,
+                    &mut p2p_inflight,
+                    &mut p2p_inflight_peers,
+                    &mut p2p_inflight_started,
+                );
+                coord.endgame_duplicate_bytes += piece_size as u64;
+                assert_eq!(coord.telemetry(1).endgame_cancelled_streams, 0);
+                assert_eq!(coord.telemetry(1).endgame_duplicate_bytes, piece_size as u64);
+            }
+            Err(join_err) => {
+                assert!(join_err.is_cancelled());
+                tracker.on_task_error(
+                    join_err.id(),
+                    join_err.is_cancelled(),
+                    &mut coord,
+                    &mut p2p_inflight,
+                    &mut p2p_inflight_peers,
+                    &mut p2p_inflight_started,
+                );
+                assert_eq!(coord.telemetry(1).endgame_cancelled_streams, 1);
+            }
+        }
+        // CRITICAL: peer_b MUST NOT have been double-decremented!
+        assert_eq!(coord.peer_inflight(peer_b), 1);
+
+        // Finish piece 1 -> total inflight settles cleanly to 0.
+        hold_piece1.notify_one();
+        let (tid_p1, p1_idx, p1_pid) = set.join_next().await.unwrap().unwrap();
+        tracker.on_task_finished(
+            tid_p1,
+            p1_idx,
+            p1_pid,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        assert_eq!(coord.total_peer_inflight(), 0);
+        assert!(p2p_inflight.is_empty());
+        assert!(p2p_inflight_peers.is_empty());
+        assert!(p2p_inflight_started.is_empty());
+    }
+
+    #[tokio::test]
+    async fn webseed_completion_aborts_redundant_p2p_and_vice_versa_with_zero_leaks() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        struct FlagDrop(Arc<AtomicBool>);
+        impl Drop for FlagDrop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let root = [0x77u8; 32];
+        let piece_size = 64 * 1024;
+        let total_size = (4 * piece_size) as u64;
+        let mut coord = SwarmCoordinator::new(root, total_size, piece_size, 0.05, None, None, None);
+        let peer_slow = iroh::SecretKey::generate().public();
+        coord.upsert_peer_bitfield(EndpointAddr::new(peer_slow), vec![true; 4]);
+
+        let mut p2p_inflight: HashSet<usize> = HashSet::new();
+        let mut p2p_inflight_peers: HashMap<usize, HashSet<EndpointId>> = HashMap::new();
+        let mut p2p_inflight_started: HashMap<usize, std::time::Instant> = HashMap::new();
+        let mut tracker = P2pInflightTracker::default();
+        let mut p2p_set: JoinSet<(TaskId, usize, EndpointId)> = JoinSet::new();
+
+        // Direction 1: WebSeed wins piece 0 while slow P2P task is in flight -> P2P task aborted!
+        let p2p_dropped = Arc::new(AtomicBool::new(false));
+        let (p2p_started_tx, mut p2p_started_rx) = tokio::sync::mpsc::channel::<()>(1);
+        {
+            let flag = p2p_dropped.clone();
+            let h = p2p_set.spawn(async move {
+                let _g = FlagDrop(flag);
+                let _ = p2p_started_tx.send(()).await;
+                std::future::pending::<()>().await;
+                (tokio::task::id(), 0usize, peer_slow)
+            });
+            tracker.register(
+                0,
+                peer_slow,
+                h,
+                &mut coord,
+                &mut p2p_inflight,
+                &mut p2p_inflight_peers,
+                &mut p2p_inflight_started,
+            );
+        }
+        let _ = p2p_started_rx.recv().await;
+        assert_eq!(coord.peer_inflight(peer_slow), 1);
+
+        let aborted = tracker.abort_piece(
+            0,
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        assert_eq!(aborted, 1);
+        coord.mark_local_have(0, None, piece_size as u64);
+
+        let err = p2p_set.join_next().await.unwrap().unwrap_err();
+        assert!(err.is_cancelled());
+        tracker.on_task_error(
+            err.id(),
+            err.is_cancelled(),
+            &mut coord,
+            &mut p2p_inflight,
+            &mut p2p_inflight_peers,
+            &mut p2p_inflight_started,
+        );
+        assert!(p2p_dropped.load(AtomicOrdering::SeqCst));
+        assert_eq!(coord.total_peer_inflight(), 0);
+        assert!(p2p_inflight.is_empty());
+        assert_eq!(coord.telemetry(1).endgame_cancelled_streams, 1);
+
+        // Direction 2: P2P completes all pieces [2..=3] covered by a slow WebSeed task -> WebSeed aborted!
+        let mut ws_set: JoinSet<(TaskId, usize, usize)> = JoinSet::new();
+        let mut ws_handles: HashMap<TaskId, (usize, usize, AbortHandle)> = HashMap::new();
+        let mut ws_inflight: HashSet<usize> = [2, 3].into_iter().collect();
+        let ws_dropped = Arc::new(AtomicBool::new(false));
+        let (ws_started_tx, mut ws_started_rx) = tokio::sync::mpsc::channel::<()>(1);
+        {
+            let flag = ws_dropped.clone();
+            let h = ws_set.spawn(async move {
+                let _g = FlagDrop(flag);
+                let _ = ws_started_tx.send(()).await;
+                std::future::pending::<()>().await;
+                (tokio::task::id(), 2usize, 3usize)
+            });
+            ws_handles.insert(h.id(), (2, 3, h));
+        }
+        let _ = ws_started_rx.recv().await;
+
+        // Only piece 2 done so far -> WebSeed still needed for piece 3.
+        coord.mark_local_have(2, Some(peer_slow), piece_size as u64);
+        assert_eq!(
+            abort_satisfied_webseed_tasks(&mut ws_handles, &mut ws_inflight, &coord.local_pieces),
+            0
+        );
+        assert!(!ws_dropped.load(AtomicOrdering::SeqCst));
+
+        // Now piece 3 done -> entire [2..=3] span satisfied -> WebSeed task aborted immediately!
+        coord.mark_local_have(3, Some(peer_slow), piece_size as u64);
+        assert_eq!(
+            abort_satisfied_webseed_tasks(&mut ws_handles, &mut ws_inflight, &coord.local_pieces),
+            1
+        );
+        let ws_err = ws_set.join_next().await.unwrap().unwrap_err();
+        assert!(ws_err.is_cancelled());
+        assert!(ws_dropped.load(AtomicOrdering::SeqCst));
+        assert!(ws_inflight.is_empty());
+        assert!(ws_handles.is_empty());
+    }
+
+    #[test]
+    fn swarm_telemetry_deserializes_legacy_json_without_endgame_cancelled_streams() {
+        let legacy_json = r#"{
+            "piece_rarity_distribution": {"2": 10},
+            "origin_upload_ratio": 0.5,
+            "endgame_duplicate_bytes": 16384,
+            "peer_backoff_scores": {},
+            "custom_relay_url": null,
+            "custom_alpn": null,
+            "active_swarms": 1
+        }"#;
+        let parsed: SwarmTelemetry = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.endgame_duplicate_bytes, 16384);
+        assert_eq!(parsed.endgame_cancelled_streams, 0);
+        assert_eq!(parsed.active_swarms, 1);
     }
 }

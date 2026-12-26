@@ -1,21 +1,31 @@
 //! Embedded zero-CDN NoSignalMesh local operator Web UI (`GET /` and `GET /mesh/`).
 
 use axum::{
+    extract::State,
     http::{header, StatusCode},
     response::IntoResponse,
 };
 
-pub const WEBUI_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'";
+use crate::sidecar::SidecarState;
+
+pub const WEBUI_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'self'";
+
+pub const WEBUI_CSP_DESKTOP_EMBED: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*";
 
 const WEBUI_HTML: &str = include_str!("../assets/webui.html");
 
 /// Serves the self-contained dark tactical slate NoSignalMesh Web UI with strict CSP headers.
-pub async fn handle_webui_index() -> impl IntoResponse {
+pub async fn handle_webui_index(State(state): State<SidecarState>) -> impl IntoResponse {
+    let csp = if state.desktop_embed_token.is_some() {
+        WEBUI_CSP_DESKTOP_EMBED
+    } else {
+        WEBUI_CSP
+    };
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CONTENT_SECURITY_POLICY, WEBUI_CSP),
+            (header::CONTENT_SECURITY_POLICY, csp),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
         ],
@@ -146,7 +156,43 @@ mod tests {
 
     #[tokio::test]
     async fn webui_response_headers_and_csp() {
-        let resp = handle_webui_index().await.into_response();
+        let dir = tempfile::TempDir::new().unwrap();
+        let id = crate::ticket::NodeIdentity::load_or_create_public(&dir.path().join("state")).unwrap();
+        let store = crate::blob_store::BlobStore::open(&dir.path().join("blobs")).unwrap();
+        let policy = crate::policy::PolicyEngine::in_memory(crate::policy::PolicyConfig::default());
+        let mesh_router = crate::router::MeshRouter::spawn(
+            id.secret_key.clone(),
+            store,
+            policy.clone(),
+            crate::router::RouterConfig {
+                site_name: "webui-test".to_string(),
+                relay_mode: crate::policy::RelayModeConfig::Disabled,
+                loopback_only: true,
+                ..crate::router::RouterConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let priv_sync = crate::private_sync::PrivateSyncNode::spawn(
+            &dir.path().join("state"),
+            Some(&id.endpoint_id),
+            crate::private_sync::PrivateSyncConfig {
+                relay_mode: crate::policy::RelayModeConfig::Disabled,
+                ..crate::private_sync::PrivateSyncConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut st = SidecarState::with_dirs(
+            mesh_router,
+            priv_sync,
+            policy,
+            None,
+            Some(dir.path().join("state")),
+            Some(dir.path().join("cache")),
+        );
+
+        let resp = handle_webui_index(State(st.clone())).await.into_response();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             resp.headers()
@@ -178,6 +224,19 @@ mod tests {
         let html = std::str::from_utf8(&body).expect("utf-8 html");
         assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
         assert!(html.len() > 4096);
+
+        st.desktop_embed_token = Some("a".repeat(64));
+        let resp_embed = handle_webui_index(State(st.clone())).await.into_response();
+        assert_eq!(
+            resp_embed
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(WEBUI_CSP_DESKTOP_EMBED)
+        );
+
+        st.mesh_router.shutdown().await.unwrap();
+        st.private_sync.shutdown().await.unwrap();
     }
 
     #[test]

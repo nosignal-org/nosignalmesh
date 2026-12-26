@@ -426,7 +426,10 @@ impl MissionManifestV1 {
             if is_forbidden_pack_filename(&pack.filename) {
                 bail!("forbidden pack filename in manifest: {}", pack.filename);
             }
-            if !matches!(pack.format.as_str(), "zim" | "mbtiles" | "tak_zip" | "gpx" | "kml") {
+            if !matches!(
+                pack.format.as_str(),
+                "zim" | "mbtiles" | "tak_zip" | "gpx" | "kml" | "any"
+            ) {
                 bail!("unsupported pack format: {}", pack.format);
             }
             if !is_valid_hex_64(&pack.blake3_root) {
@@ -642,13 +645,29 @@ pub struct BootstrapPeer {
     pub endpoint_addr: EndpointAddr,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapEntry {
     pub filename: String,
     pub blake3_root: String,
     pub size_bytes: u64,
     pub endpoint_id: String,
     pub ticket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1409,6 +1428,7 @@ mod tests {
                 size_bytes: 524_288,
                 endpoint_id: id.node_id.clone(),
                 ticket: uri,
+                ..Default::default()
             }],
             catalog_seq: None,
             expires_at: None,

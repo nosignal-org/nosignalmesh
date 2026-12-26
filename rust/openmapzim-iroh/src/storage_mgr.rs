@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use chrono::Utc;
 use futures_lite::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,19 +23,19 @@ use crate::{
     metrics_db::is_enospc_io,
     policy::PolicyUpdate,
     sidecar::{import_downloads_dir, SidecarState},
-    zim_scan::{dir_size_and_count, is_private_track_path},
+    ticket::OpenMapZimTicket,
+    zim_scan::{
+        dir_size_and_count, infer_file_kind, infer_mime_type, is_private_track_path,
+        is_reserved_internal_filename,
+    },
 };
 
 const STORAGE_CONFIG_FILE: &str = "storage_config.json";
-const ALLOWED_PACK_EXTENSIONS: &[&str] = &[
-    ".zim",
-    ".zim.idx",
-    ".mbtiles",
-    ".kmz",
-    ".zip",
-    ".gguf",
-    ".pdf",
-];
+pub const FILE_METADATA_FILE: &str = "file_metadata.json";
+pub const ITEM_META_SCHEMA_V1: &str = "nosignalmesh.item-meta.v1";
+pub const MAX_ITEM_METADATA_BYTES: usize = 4096;
+pub const MAX_ITEM_METADATA_TAGS: usize = 12;
+pub const MAX_ITEM_METADATA_TAG_LEN: usize = 32;
 const FORBIDDEN_ROOTS: &[&str] = &[
     "/",
     "/etc",
@@ -104,6 +105,269 @@ pub struct UploadQuery {
 #[derive(Debug, Deserialize)]
 pub struct DeleteQuery {
     pub delete_idx: Option<String>,
+}
+
+/// Human-readable sidecar metadata for any shared file (`nosignalmesh.item-meta.v1`),
+/// persisted outside blob bytes in `<state_dir>/file_metadata.json` (`0600`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemMetadataV1 {
+    pub schema: String,
+    #[serde(default)]
+    pub blake3_root: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default = "default_item_visibility")]
+    pub visibility: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_item_visibility() -> String {
+    "link_only".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileMetadataStoreFile {
+    #[serde(default)]
+    pub items: HashMap<String, ItemMetadataV1>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ItemMetadataUpdateRequest {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub mime_type: Option<String>,
+    pub license: Option<String>,
+    pub author: Option<String>,
+    pub visibility: Option<String>,
+}
+
+pub fn load_file_metadata_store(state_dir: &Path) -> FileMetadataStoreFile {
+    let path = state_dir.join(FILE_METADATA_FILE);
+    let Ok(raw) = fs::read_to_string(path) else {
+        return FileMetadataStoreFile::default();
+    };
+    serde_json::from_str::<FileMetadataStoreFile>(&raw).unwrap_or_default()
+}
+
+pub fn lookup_item_metadata<'a>(
+    store: &'a FileMetadataStoreFile,
+    blake3_root: &str,
+    filename: &str,
+) -> Option<&'a ItemMetadataV1> {
+    if !blake3_root.is_empty() {
+        if let Some(m) = store.items.get(blake3_root) {
+            return Some(m);
+        }
+    }
+    if let Some(m) = store.items.get(filename) {
+        return Some(m);
+    }
+    store.items.values().find(|m| m.filename == filename)
+}
+
+pub fn save_file_metadata_store_atomic(
+    state_dir: &Path,
+    store: &FileMetadataStoreFile,
+) -> io::Result<()> {
+    fs::create_dir_all(state_dir)?;
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = state_dir.join(format!(".{FILE_METADATA_FILE}.{pid}.{seq}.tmp"));
+    let final_path = state_dir.join(FILE_METADATA_FILE);
+    let bytes = serde_json::to_vec_pretty(store)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    {
+        let mut f = File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn clean_opt_field(
+    raw: Option<String>,
+    field: &str,
+    max_len: usize,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_len {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Field '{field}' exceeds {max_len} characters."),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Field '{field}' contains invalid control characters."),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn build_validated_item_metadata(
+    existing: Option<&ItemMetadataV1>,
+    filename: &str,
+    blake3_root: &str,
+    req: ItemMetadataUpdateRequest,
+) -> Result<ItemMetadataV1, (StatusCode, String)> {
+    let visibility = match req.visibility {
+        Some(v) => {
+            let norm = v.trim().to_ascii_lowercase();
+            if norm != "link_only" && norm != "catalog" {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Field 'visibility' must be 'link_only' or 'catalog'.".to_string(),
+                ));
+            }
+            norm
+        }
+        None => existing
+            .map(|e| e.visibility.clone())
+            .unwrap_or_else(default_item_visibility),
+    };
+
+    let tags = match req.tags {
+        Some(raw_tags) => {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for t in raw_tags {
+                let cleaned = t.trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if cleaned.chars().count() > MAX_ITEM_METADATA_TAG_LEN {
+                    return Err((
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!(
+                            "Tag '{cleaned}' exceeds {MAX_ITEM_METADATA_TAG_LEN} characters."
+                        ),
+                    ));
+                }
+                if cleaned.chars().any(|c| c.is_control()) {
+                    return Err((
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Tags must not contain control characters.".to_string(),
+                    ));
+                }
+                let key = cleaned.to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(cleaned.to_string());
+                }
+            }
+            if out.len() > MAX_ITEM_METADATA_TAGS {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("At most {MAX_ITEM_METADATA_TAGS} tags are allowed."),
+                ));
+            }
+            out
+        }
+        None => existing.map(|e| e.tags.clone()).unwrap_or_default(),
+    };
+
+    let title = if req.title.is_some() {
+        clean_opt_field(req.title, "title", 200)?
+    } else {
+        existing.and_then(|e| e.title.clone())
+    };
+    let description = if req.description.is_some() {
+        clean_opt_field(req.description, "description", 1024)?
+    } else {
+        existing.and_then(|e| e.description.clone())
+    };
+    let category = if req.category.is_some() {
+        clean_opt_field(req.category, "category", 64)?
+    } else {
+        existing
+            .and_then(|e| e.category.clone())
+            .or_else(|| Some(infer_file_kind(filename).to_string()))
+    };
+    let mime_type = if req.mime_type.is_some() {
+        clean_opt_field(req.mime_type, "mime_type", 128)?
+    } else {
+        existing
+            .and_then(|e| e.mime_type.clone())
+            .or_else(|| Some(infer_mime_type(filename).to_string()))
+    };
+    let license = if req.license.is_some() {
+        clean_opt_field(req.license, "license", 64)?
+    } else {
+        existing.and_then(|e| e.license.clone())
+    };
+    let author = if req.author.is_some() {
+        clean_opt_field(req.author, "author", 128)?
+    } else {
+        existing.and_then(|e| e.author.clone())
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let item = ItemMetadataV1 {
+        schema: ITEM_META_SCHEMA_V1.to_string(),
+        blake3_root: blake3_root.to_string(),
+        filename: filename.to_string(),
+        title,
+        description,
+        category,
+        tags,
+        mime_type,
+        license,
+        author,
+        visibility,
+        created_at: existing
+            .map(|e| e.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now,
+    };
+
+    let encoded_len = serde_json::to_vec(&item)
+        .map(|b| b.len())
+        .unwrap_or(MAX_ITEM_METADATA_BYTES + 1);
+    if encoded_len > MAX_ITEM_METADATA_BYTES {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Item metadata JSON exceeds {MAX_ITEM_METADATA_BYTES} bytes ({encoded_len} bytes)."
+            ),
+        ));
+    }
+    Ok(item)
 }
 
 fn json_err(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
@@ -325,22 +589,26 @@ pub fn validate_safe_pack_filename(raw: &str) -> Result<String, (StatusCode, Str
         ));
     }
     let low = name.to_ascii_lowercase();
-    if low.starts_with("personal_tracks") {
+    if low.starts_with("personal_tracks") || low == "private-tracks" || low.starts_with("private-tracks") {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Personal track filenames are reserved and cannot be uploaded here.".to_string(),
+            "Personal track filenames are reserved and cannot be uploaded or shared here."
+                .to_string(),
         ));
     }
-    if !ALLOWED_PACK_EXTENSIONS.iter().any(|ext| low.ends_with(ext)) {
+    if is_reserved_internal_filename(&low) {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "Unsupported file extension. Allowed: {}",
-                ALLOWED_PACK_EXTENSIONS.join(", ")
-            ),
+            "Reserved temporary/internal sidecar suffixes (.part, .tmp, .nosignal.json) are not allowed."
+                .to_string(),
         ));
     }
     Ok(name.to_string())
+}
+
+/// Returns `true` if `name` passes the Tier 1 safety denylist for shared/indexed files.
+pub fn is_eligible_shared_filename(name: &str) -> bool {
+    validate_safe_pack_filename(name).is_ok()
 }
 
 pub fn check_dir_writable(dir: &Path) -> bool {
@@ -927,7 +1195,9 @@ pub async fn handle_file_upload(
     }
 
     let low = filename.to_ascii_lowercase();
-    let (blake3_root, ticket) = if low.ends_with(".zim") || low.ends_with(".zim.idx") {
+    let mime_type = infer_mime_type(&filename).to_string();
+    let file_kind = infer_file_kind(&filename).to_string();
+    let (blake3_root, ticket) = {
         let st_bg = state.clone();
         let fp_bg = final_path.clone();
         let dl_bg = downloads_dir.clone();
@@ -942,13 +1212,20 @@ pub async fn handle_file_upload(
                     let mut names = st_bg.seeded_names.write();
                     let list = names.entry(meta.blake3_root.clone()).or_default();
                     if !list.contains(&fn_bg) {
-                        list.push(fn_bg);
+                        list.push(fn_bg.clone());
                     }
                 }
                 let eid = hex::encode(st_bg.mesh_router.endpoint.id().as_bytes());
-                let short_id = &eid[..12.min(eid.len())];
-                let advertise = "127.0.0.1:8094";
-                tkt = format!("nosignalmesh://{short_id}@{advertise}/{b3}");
+                let alpn = String::from_utf8_lossy(&st_bg.mesh_router.range_alpn()).to_string();
+                let zero_ip_ticket = OpenMapZimTicket {
+                    endpoint_id: eid,
+                    blake3_root: b3.clone(),
+                    size_bytes: meta.size_bytes,
+                    filename: Some(fn_bg),
+                    relay_url: st_bg.mesh_router.custom_relay_url.clone(),
+                    alpn: Some(alpn),
+                };
+                tkt = zero_ip_ticket.to_uri().unwrap_or_default();
             }
             let _ = st_bg.zim_scan.scan_dir(&dl_bg);
             if is_zim {
@@ -958,8 +1235,6 @@ pub async fn handle_file_upload(
         })
         .await
         .unwrap_or_else(|_| (String::new(), String::new()))
-    } else {
-        (String::new(), String::new())
     };
     state.public_catalog_cache.write().invalidate();
 
@@ -975,6 +1250,8 @@ pub async fn handle_file_upload(
             "status": "uploaded",
             "filename": filename,
             "size_bytes": size_bytes,
+            "mime_type": mime_type,
+            "file_kind": file_kind,
             "blake3_root": blake3_root,
             "ticket": ticket,
             "idx_present": idx_present,
@@ -1080,6 +1357,24 @@ pub async fn handle_file_inspect(
     } else {
         "mounted_share"
     };
+    let stored_meta = state
+        .state_dir
+        .as_deref()
+        .map(load_file_metadata_store)
+        .and_then(|s| lookup_item_metadata(&s, &blake3_root, &filename).cloned());
+    let mime_type = stored_meta
+        .as_ref()
+        .and_then(|m| m.mime_type.clone())
+        .unwrap_or_else(|| infer_mime_type(&filename).to_string());
+    let file_kind = infer_file_kind(&filename).to_string();
+    let effective_title = stored_meta
+        .as_ref()
+        .and_then(|m| m.title.clone())
+        .unwrap_or(title);
+    let visibility = stored_meta
+        .as_ref()
+        .map(|m| m.visibility.clone())
+        .unwrap_or_else(default_item_visibility);
 
     (
         StatusCode::OK,
@@ -1091,7 +1386,16 @@ pub async fn handle_file_inspect(
             "size_bytes": size_bytes,
             "mtime_unix_s": mtime_unix_s,
             "project": project,
-            "title": title,
+            "mime_type": mime_type,
+            "file_kind": file_kind,
+            "title": effective_title,
+            "description": stored_meta.as_ref().and_then(|m| m.description.clone()),
+            "category": stored_meta.as_ref().and_then(|m| m.category.clone()).unwrap_or_else(|| file_kind.clone()),
+            "tags": stored_meta.as_ref().map(|m| m.tags.clone()).unwrap_or_default(),
+            "license": stored_meta.as_ref().and_then(|m| m.license.clone()),
+            "author": stored_meta.as_ref().and_then(|m| m.author.clone()),
+            "visibility": visibility,
+            "metadata": stored_meta,
             "region": region,
             "bounds": bounds,
             "idx_present": idx_present,
@@ -1104,6 +1408,148 @@ pub async fn handle_file_inspect(
         })),
     )
         .into_response()
+}
+
+pub async fn handle_file_metadata_get(
+    State(state): State<SidecarState>,
+    AxumPath(raw_filename): AxumPath<String>,
+) -> Response {
+    state.policy.metrics_db().inc_http_request();
+    let filename = match validate_safe_pack_filename(&raw_filename) {
+        Ok(n) => n,
+        Err((st, msg)) => return json_err(st, "VALIDATION_ERROR", msg),
+    };
+    let exists = state
+        .all_scan_dirs()
+        .into_iter()
+        .any(|(d, _)| d.join(&filename).is_file());
+    if !exists {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            "FILE_NOT_FOUND",
+            format!("File not found: {filename}"),
+        );
+    }
+    let inv = crate::sidecar::build_inventory_json_pub(&state);
+    let blake3_root = inv
+        .get("archives")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("filename").and_then(Value::as_str) == Some(filename.as_str()))
+        })
+        .and_then(|a| a.get("blake3_root").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+
+    let stored = state
+        .state_dir
+        .as_deref()
+        .map(load_file_metadata_store)
+        .and_then(|s| lookup_item_metadata(&s, &blake3_root, &filename).cloned());
+
+    match stored {
+        Some(item) => (StatusCode::OK, Json(json!(item))).into_response(),
+        None => {
+            let now = Utc::now().to_rfc3339();
+            let default_item = ItemMetadataV1 {
+                schema: ITEM_META_SCHEMA_V1.to_string(),
+                blake3_root,
+                filename: filename.clone(),
+                title: None,
+                description: None,
+                category: Some(infer_file_kind(&filename).to_string()),
+                tags: Vec::new(),
+                mime_type: Some(infer_mime_type(&filename).to_string()),
+                license: None,
+                author: None,
+                visibility: default_item_visibility(),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            (StatusCode::OK, Json(json!(default_item))).into_response()
+        }
+    }
+}
+
+pub async fn handle_file_metadata_put(
+    State(state): State<SidecarState>,
+    AxumPath(raw_filename): AxumPath<String>,
+    body: String,
+) -> Response {
+    state.policy.metrics_db().inc_http_request();
+    let filename = match validate_safe_pack_filename(&raw_filename) {
+        Ok(n) => n,
+        Err((st, msg)) => return json_err(st, "VALIDATION_ERROR", msg),
+    };
+    let Some(state_dir) = state.state_dir.as_deref() else {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "STATE_DIR_UNAVAILABLE",
+            "State directory is not configured for metadata persistence.",
+        );
+    };
+    let exists = state
+        .all_scan_dirs()
+        .into_iter()
+        .any(|(d, _)| d.join(&filename).is_file());
+    if !exists {
+        return json_err(
+            StatusCode::NOT_FOUND,
+            "FILE_NOT_FOUND",
+            format!("File not found: {filename}"),
+        );
+    }
+
+    let req: ItemMetadataUpdateRequest = match serde_json::from_str(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "MALFORMED_JSON",
+                format!("Invalid metadata JSON: {e}"),
+            );
+        }
+    };
+
+    let inv = crate::sidecar::build_inventory_json_pub(&state);
+    let blake3_root = inv
+        .get("archives")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("filename").and_then(Value::as_str) == Some(filename.as_str()))
+        })
+        .and_then(|a| a.get("blake3_root").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+
+    let mut store = load_file_metadata_store(state_dir);
+    let existing = lookup_item_metadata(&store, &blake3_root, &filename).cloned();
+    let validated =
+        match build_validated_item_metadata(existing.as_ref(), &filename, &blake3_root, req) {
+            Ok(v) => v,
+            Err((st, msg)) => return json_err(st, "VALIDATION_ERROR", msg),
+        };
+
+    // Remove any stale filename-keyed entry once blake3_root is known.
+    store.items.retain(|_, v| v.filename != filename);
+    let key = if !blake3_root.is_empty() {
+        blake3_root
+    } else {
+        filename
+    };
+    store.items.insert(key, validated.clone());
+
+    if let Err(e) = save_file_metadata_store_atomic(state_dir, &store) {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "IO_ERROR",
+            format!("Failed to persist file metadata: {e}"),
+        );
+    }
+    state.public_catalog_cache.write().invalidate();
+    (StatusCode::OK, Json(json!(validated))).into_response()
 }
 
 pub async fn handle_file_delete(
@@ -1423,8 +1869,17 @@ mod tests {
         let (st, dl, _share) = make_test_state(&tmp).await;
         let app = build_sidecar_router(st);
 
-        // Reject traversal filename and disallowed extension
-        for bad_name in ["../evil.zim", "sub/a.zim", "malware.exe", ".hidden.zim"] {
+        // Reject traversal, hidden, private-track, and reserved internal sidecar/temp filenames
+        for bad_name in [
+            "../evil.zim",
+            "sub/a.zim",
+            ".hidden.zim",
+            "personal_tracks_secret.zim",
+            "private-tracks",
+            "partial.part",
+            "scratch.tmp",
+            "sidecar.nosignal.json",
+        ] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -1658,5 +2113,287 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
         assert!(!dl.join("oversized_pack.zim").exists());
         assert!(!dl.join(".oversized_pack.zim.part").exists());
+    }
+
+    #[tokio::test]
+    async fn tier1_any_file_upload_metadata_qr_bootstrap_and_drop_any_format() {
+        let tmp = TempDir::new().unwrap();
+        let (st, dl, _share) = make_test_state(&tmp).await;
+        let state_dir = st.state_dir.clone().unwrap();
+        let app = build_sidecar_router(st);
+
+        // 1. Upload arbitrary non-ZIM files (.pdf and .txt) -> both auto-indexed into BlobStore
+        let pdf_bytes = b"%PDF-1.7\nBackcountry First Aid Field Reference payload 0123456789\n%%EOF";
+        let up_pdf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mesh/files/upload")
+                    .header("x-filename", "field_first_aid_2026.pdf")
+                    .body(Body::from(pdf_bytes.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_pdf.status(), StatusCode::CREATED);
+        let pdf_v: Value =
+            serde_json::from_slice(&to_bytes(up_pdf.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let pdf_root = pdf_v["blake3_root"].as_str().unwrap().to_string();
+        assert_eq!(pdf_root.len(), 64);
+        assert_eq!(pdf_v["mime_type"], "application/pdf");
+        assert_eq!(pdf_v["file_kind"], "document");
+        assert!(
+            pdf_v["ticket"]
+                .as_str()
+                .unwrap()
+                .starts_with("nosignalmesh://blob/"),
+            "expected zero-IP nosignalmesh://blob/ ticket, got {:?}",
+            pdf_v["ticket"]
+        );
+
+        let txt_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mesh/files/upload")
+                    .header("x-filename", "radio_frequencies.txt")
+                    .body(Body::from("146.520 MHz 2m Simplex\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(txt_up.status(), StatusCode::CREATED);
+        assert!(dl.join("radio_frequencies.txt").is_file());
+
+        // 2. PUT /api/mesh/files/{filename}/metadata validation & atomic 0600 persistence
+        let bad_vis = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/mesh/files/field_first_aid_2026.pdf/metadata")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"visibility":"everyone"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_vis.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let too_many_tags = serde_json::to_string(&json!({
+            "tags": (0..13).map(|i| format!("t{i}")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let bad_tags = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/mesh/files/field_first_aid_2026.pdf/metadata")
+                    .header("content-type", "application/json")
+                    .body(Body::from(too_many_tags))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tags.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let meta_body = serde_json::to_string(&json!({
+            "title": "Backcountry First Aid Field Reference",
+            "description": "Offline trauma, hypothermia, and water purification handbook.",
+            "category": "document",
+            "tags": ["medical", "first-aid", "offline-manual"],
+            "license": "CC-BY-SA-4.0",
+            "author": "Community Contributor",
+            "visibility": "catalog"
+        }))
+        .unwrap();
+        let put_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/mesh/files/field_first_aid_2026.pdf/metadata")
+                    .header("content-type", "application/json")
+                    .body(Body::from(meta_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_ok.status(), StatusCode::OK);
+        let saved_meta: Value =
+            serde_json::from_slice(&to_bytes(put_ok.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(saved_meta["schema"], ITEM_META_SCHEMA_V1);
+        assert_eq!(saved_meta["blake3_root"], pdf_root);
+        assert_eq!(saved_meta["visibility"], "catalog");
+        assert_eq!(saved_meta["tags"].as_array().unwrap().len(), 3);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(state_dir.join(FILE_METADATA_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "file_metadata.json must have 0600 permissions");
+        }
+
+        // 3. Verify inventory, inspect, and /sidecar/bootstrap all merge metadata + file_kind + mime_type
+        let inv_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mesh/inventory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv_resp.status(), StatusCode::OK);
+        let inv_v: Value =
+            serde_json::from_slice(&to_bytes(inv_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let pdf_inv = inv_v["archives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["filename"] == "field_first_aid_2026.pdf")
+            .expect("uploaded PDF must appear in /api/mesh/inventory");
+        assert_eq!(pdf_inv["file_kind"], "document");
+        assert_eq!(pdf_inv["mime_type"], "application/pdf");
+        assert_eq!(pdf_inv["title"], "Backcountry First Aid Field Reference");
+        assert_eq!(pdf_inv["visibility"], "catalog");
+        assert_eq!(pdf_inv["blake3_root"], pdf_root);
+
+        let txt_inv = inv_v["archives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["filename"] == "radio_frequencies.txt")
+            .expect("uploaded TXT must appear in /api/mesh/inventory");
+        assert_eq!(txt_inv["visibility"], "link_only");
+
+        let insp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mesh/files/field_first_aid_2026.pdf/inspect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(insp_resp.status(), StatusCode::OK);
+        let insp_v: Value =
+            serde_json::from_slice(&to_bytes(insp_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(insp_v["title"], "Backcountry First Aid Field Reference");
+        assert_eq!(insp_v["license"], "CC-BY-SA-4.0");
+        assert_eq!(insp_v["mime_type"], "application/pdf");
+
+        let bs_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sidecar/bootstrap")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bs_resp.status(), StatusCode::OK);
+        let bs_v: Value =
+            serde_json::from_slice(&to_bytes(bs_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let bs_pdf = bs_v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["filename"] == "field_first_aid_2026.pdf")
+            .expect("PDF entry in /sidecar/bootstrap");
+        assert_eq!(bs_pdf["title"], "Backcountry First Aid Field Reference");
+        assert_eq!(bs_pdf["visibility"], "catalog");
+
+        // 4. Non-ZIM QR SVG generation works out of the box
+        let qr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mesh/files/field_first_aid_2026.pdf/qr?mode=blob&format=json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qr_resp.status(), StatusCode::OK);
+        let qr_v: Value =
+            serde_json::from_slice(&to_bytes(qr_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(qr_v["uri"].as_str().unwrap().starts_with("nosignalmesh://blob/"));
+        assert!(qr_v["svg"].as_str().unwrap().starts_with("<svg"));
+
+        // 5. NoSignalDrop manifest with format="any" publishes cleanly & serves attachment download
+        let drop_manifest = serde_json::to_string(&json!({
+            "schema": "nosignalmaps.mission-manifest.v1",
+            "manifest_version": 1,
+            "mission_name": "First Aid Field Reference Drop",
+            "created_at": "2026-12-26T00:00:00Z",
+            "expires_at": "2099-12-31T23:59:59Z",
+            "share_scope": "manifest_only",
+            "aoi": { "mode": "full_pack" },
+            "packs": [{
+                "filename": "field_first_aid_2026.pdf",
+                "layer": "document",
+                "format": "any",
+                "blake3_root": pdf_root,
+                "size_bytes": pdf_bytes.len()
+            }]
+        }))
+        .unwrap();
+        let pub_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mesh/manifests")
+                    .header("content-type", "application/json")
+                    .body(Body::from(drop_manifest))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::CREATED);
+        let pub_v: Value =
+            serde_json::from_slice(&to_bytes(pub_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let mroot = pub_v["manifest_root"].as_str().unwrap();
+
+        let dl_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/drop/file/{mroot}/field_first_aid_2026.pdf"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            dl_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(
+            dl_resp
+                .headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .starts_with("attachment;")
+        );
     }
 }

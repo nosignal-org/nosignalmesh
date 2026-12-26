@@ -67,9 +67,11 @@ use crate::{
     },
     storage_mgr::{
         check_dir_writable, disk_usage_with_source, effective_safety_reserve_bytes,
-        find_existing_ancestor, handle_file_delete, handle_file_inspect, handle_file_upload,
-        handle_get_storage_config, handle_put_storage_config, handle_timeseries,
-        load_storage_config, DEFAULT_MAX_STAGING_MIB,
+        find_existing_ancestor, handle_file_delete, handle_file_inspect, handle_file_metadata_get,
+        handle_file_metadata_put, handle_file_upload, handle_get_storage_config,
+        handle_put_storage_config, handle_timeseries, is_eligible_shared_filename,
+        load_file_metadata_store, load_storage_config, lookup_item_metadata,
+        DEFAULT_MAX_STAGING_MIB,
     },
     swarm::{
         download_hybrid_swarm_blob_with_progress, GossipPeerDiscovery, HttpWaterfallTarget,
@@ -217,6 +219,9 @@ pub struct SidecarState {
     pub auth: Arc<AuthManager>,
     pub loopback_bound: bool,
     pub offline_locked: bool,
+    /// Per-launch 256-bit capability token injected exclusively by the Desktop Tauri shell
+    /// (`NOSIGNAL_DESKTOP_EMBED_TOKEN`) when bound to loopback. Always `None` on standalone nodes.
+    pub desktop_embed_token: Option<String>,
     pub bootstrap: Arc<BootstrapClient>,
     pub public_catalog_cache: Arc<RwLock<PublicCatalogCache>>,
     pub zim_registry: Arc<ZimRegistry>,
@@ -334,6 +339,7 @@ impl SidecarState {
             auth: Arc::new(AuthManager::disabled()),
             loopback_bound: false,
             offline_locked: false,
+            desktop_embed_token: None,
             bootstrap: Arc::new(BootstrapClient::default_in_memory()),
             public_catalog_cache: Arc::new(RwLock::new(PublicCatalogCache::default())),
             zim_registry: Arc::new(ZimRegistry::new()),
@@ -684,11 +690,13 @@ async fn cors_middleware(
             return resp;
         }
         if let Some(ref orig) = origin {
-            if !crate::auth::is_allowed_browser_origin(
+            let allow_tauri = state.loopback_bound && state.desktop_embed_token.is_some();
+            let orig_ok = crate::auth::is_allowed_browser_origin(
                 orig,
                 host_hdr.as_deref(),
                 state.loopback_bound,
-            ) {
+            ) || (allow_tauri && crate::auth::is_tauri_shell_origin(orig));
+            if !orig_ok {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({
@@ -711,7 +719,7 @@ async fn cors_middleware(
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "Content-Type, Authorization, Range, X-NoSignal-Transport, X-TerraZIM-Transport, X-Filename, X-Confirm-Delete",
+                    "Content-Type, Authorization, Range, X-NoSignal-Transport, X-TerraZIM-Transport, X-Filename, X-Confirm-Delete, X-NoSignal-Desktop-Token",
                 ),
             );
             return resp;
@@ -743,7 +751,10 @@ async fn cors_middleware(
             ),
         );
     } else if let Some(ref orig) = origin {
-        if crate::auth::is_allowed_browser_origin(orig, host_hdr.as_deref(), state.loopback_bound) {
+        let allow_tauri = state.loopback_bound && state.desktop_embed_token.is_some();
+        if crate::auth::is_allowed_browser_origin(orig, host_hdr.as_deref(), state.loopback_bound)
+            || (allow_tauri && crate::auth::is_tauri_shell_origin(orig))
+        {
             if let Ok(hv) = HeaderValue::from_str(orig) {
                 headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
             }
@@ -778,6 +789,10 @@ pub fn build_sidecar_router(state: SidecarState) -> Router {
         .route("/api/mesh/timeseries", get(handle_timeseries))
         .route("/api/mesh/files/upload", post(handle_file_upload))
         .route("/api/mesh/files/{filename}/inspect", get(handle_file_inspect))
+        .route(
+            "/api/mesh/files/{filename}/metadata",
+            get(handle_file_metadata_get).put(handle_file_metadata_put),
+        )
         .route("/api/mesh/files/{filename}", delete(handle_file_delete))
         .route("/api/mesh/qr", get(handle_node_qr))
         .route("/api/mesh/files/{filename}/qr", get(handle_file_qr))
@@ -1046,11 +1061,10 @@ pub fn import_downloads_dir(state: &SidecarState) -> Result<Vec<SeededBlobInfo>>
                 let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                     return false;
                 };
-                if name.starts_with('.') || name.starts_with("personal_tracks") {
+                if !is_eligible_shared_filename(name) {
                     return false;
                 }
-                (name.ends_with(".zim") || name.ends_with(".zim.idx"))
-                    && seen_names.insert(name.to_string())
+                seen_names.insert(name.to_string())
             })
             .collect();
         dir_entries.sort();
@@ -1545,6 +1559,30 @@ pub const DESKTOP_UI_ZIM_CSP: &str =
 pub const DESKTOP_CONTENT_ZIM_CSP: &str =
     "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
 
+/// Scoped Desktop online-starter CSP applied ONLY when running in online Desktop Tauri mode
+/// (`desktop_embed_token.is_some()` or explicit `NOSIGNAL_ALLOW_ONLINE_STARTER_MAP=1`, `InternetMesh`,
+/// relay not disabled, and `!offline_locked`) so first-launch users with 0 offline map packs can
+/// view OpenStreetMap / OpenFreeMap starter tiles. Standalone / air-gap mode never emits this CSP.
+pub const DESKTOP_ONLINE_STARTER_CSP: &str =
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
+
+pub fn allow_desktop_online_starter_csp(state: &SidecarState) -> bool {
+    if state.offline_locked {
+        return false;
+    }
+    let cfg = state.policy.config();
+    if cfg.policy.network_mode != crate::policy::NetworkMode::InternetMesh
+        || cfg.policy.relay_mode == crate::policy::RelayModeConfig::Disabled
+    {
+        return false;
+    }
+    state.desktop_embed_token.is_some()
+        || std::env::var("NOSIGNAL_ALLOW_ONLINE_STARTER_MAP")
+            .ok()
+            .as_deref()
+            == Some("1")
+}
+
 fn contains_forbidden_zim_path(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("personal_tracks")
@@ -1680,13 +1718,22 @@ async fn serve_desktop_zim_entry(
     let registry = Arc::clone(&state.zim_registry);
     let aid = archive_id.to_string();
 
+    let allow_online_starter = allow_desktop_online_starter_csp(state);
     let joined = tokio::task::spawn_blocking(move || {
         serve_zim_entry_sync(&registry, &aid, &clean_path, range_hdr.as_deref(), is_head, is_ui_mount)
     })
     .await;
 
     match joined {
-        Ok(resp) => resp,
+        Ok(mut resp) => {
+            if allow_online_starter && resp.status().is_success() {
+                resp.headers_mut().insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(DESKTOP_ONLINE_STARTER_CSP),
+                );
+            }
+            resp
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("ZIM worker error: {err}"),
@@ -2217,6 +2264,11 @@ async fn handle_bootstrap(State(state): State<SidecarState>) -> Response {
     }
 
     let alpn = String::from_utf8_lossy(&state.mesh_router.range_alpn()).to_string();
+    let meta_store = state
+        .state_dir
+        .as_deref()
+        .map(load_file_metadata_store)
+        .unwrap_or_default();
     let seeded = collect_seeded_blobs(&state);
     let mut tickets = Vec::new();
     let mut entries = Vec::new();
@@ -2230,6 +2282,7 @@ async fn handle_bootstrap(State(state): State<SidecarState>) -> Response {
             alpn: Some(alpn.clone()),
         };
         if let Ok(uri) = t.to_uri() {
+            let stored_meta = lookup_item_metadata(&meta_store, &b.blake3_root, &b.filename);
             tickets.push(uri.clone());
             entries.push(BootstrapEntry {
                 filename: b.filename,
@@ -2237,6 +2290,14 @@ async fn handle_bootstrap(State(state): State<SidecarState>) -> Response {
                 size_bytes: b.size_bytes,
                 endpoint_id: endpoint_id.clone(),
                 ticket: uri,
+                title: stored_meta.and_then(|m| m.title.clone()),
+                description: stored_meta.and_then(|m| m.description.clone()),
+                category: stored_meta.and_then(|m| m.category.clone()),
+                tags: stored_meta.filter(|m| !m.tags.is_empty()).map(|m| m.tags.clone()),
+                mime_type: stored_meta.and_then(|m| m.mime_type.clone()),
+                license: stored_meta.and_then(|m| m.license.clone()),
+                author: stored_meta.and_then(|m| m.author.clone()),
+                visibility: stored_meta.map(|m| m.visibility.clone()),
             });
         }
     }
@@ -2361,6 +2422,8 @@ fn build_stats_payload(state: &SidecarState) -> Value {
             "backoff_factor": rt.ledbat.backoff_factor,
             "observed_rtt_p50_ms": rt.ledbat.observed_rtt_p50_ms,
             "observed_rtt_p95_ms": rt.ledbat.observed_rtt_p95_ms,
+            "base_rtt_ms": rt.ledbat.base_rtt_ms,
+            "queuing_delay_ms": rt.ledbat.queuing_delay_ms,
             "backoff_active": rt.ledbat.backoff_active,
             "aimd_scale": rt.ledbat.aimd_scale,
             "effective_upload_kib_s": eff_up,
@@ -2538,6 +2601,68 @@ fn build_inventory_json(state: &SidecarState) -> Value {
             }
         }
         let total = arr.len() as u64;
+        let meta_store = state
+            .state_dir
+            .as_deref()
+            .map(load_file_metadata_store)
+            .unwrap_or_default();
+        let alpn_str = String::from_utf8_lossy(&state.mesh_router.range_alpn()).to_string();
+        for item in arr.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                let fname = obj
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let b3 = obj
+                    .get("blake3_root")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let sz = obj.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+                if !b3.is_empty() {
+                    if let Ok(uri) = (OpenMapZimTicket {
+                        endpoint_id: eid.clone(),
+                        blake3_root: b3.clone(),
+                        size_bytes: sz,
+                        filename: Some(fname.clone()),
+                        relay_url: state.mesh_router.custom_relay_url.clone(),
+                        alpn: Some(alpn_str.clone()),
+                    })
+                    .to_uri()
+                    {
+                        obj.insert("ticket".to_string(), json!(uri));
+                    }
+                }
+                if let Some(m) = lookup_item_metadata(&meta_store, &b3, &fname) {
+                    if let Some(ref t) = m.title {
+                        obj.insert("title".to_string(), json!(t));
+                    }
+                    if let Some(ref d) = m.description {
+                        obj.insert("description".to_string(), json!(d));
+                    }
+                    if let Some(ref c) = m.category {
+                        obj.insert("category".to_string(), json!(c));
+                    }
+                    if !m.tags.is_empty() {
+                        obj.insert("tags".to_string(), json!(m.tags));
+                    }
+                    if let Some(ref mt) = m.mime_type {
+                        obj.insert("mime_type".to_string(), json!(mt));
+                    }
+                    if let Some(ref lic) = m.license {
+                        obj.insert("license".to_string(), json!(lic));
+                    }
+                    if let Some(ref auth) = m.author {
+                        obj.insert("author".to_string(), json!(auth));
+                    }
+                    obj.insert("visibility".to_string(), json!(m.visibility));
+                    obj.insert("metadata".to_string(), json!(m));
+                } else {
+                    obj.insert("visibility".to_string(), json!("link_only"));
+                }
+            }
+        }
         let prev_verified = payload
             .get("verified_count")
             .and_then(Value::as_u64)
@@ -2677,6 +2802,8 @@ async fn handle_prometheus_metrics(State(state): State<SidecarState>) -> Respons
         storage_budget_bytes: cfg.policy.max_storage_mib.saturating_mul(1024 * 1024),
         ledbat_rtt_p50_ms: rt.ledbat.observed_rtt_p50_ms,
         ledbat_rtt_p95_ms: rt.ledbat.observed_rtt_p95_ms,
+        ledbat_base_rtt_ms: rt.ledbat.base_rtt_ms,
+        ledbat_queuing_delay_ms: rt.ledbat.queuing_delay_ms,
         ledbat_aimd_scale: rt.ledbat.aimd_scale,
         ledbat_backoff_active: rt.ledbat.backoff_active,
         zim_scan_cache_hits: scan_stats.cache_hits,
@@ -7089,6 +7216,7 @@ async fn handle_drop_file_download(
                     (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
                     (header::CONTENT_LENGTH, buf.len().to_string()),
                     (header::CONTENT_DISPOSITION, disposition),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                     (header::CACHE_CONTROL, "no-store".to_string()),
                 ],
                 buf,
@@ -7109,6 +7237,7 @@ async fn handle_drop_file_download(
                     (header::ACCEPT_RANGES, "bytes".to_string()),
                     (header::CONTENT_LENGTH, buf.len().to_string()),
                     (header::CONTENT_DISPOSITION, disposition),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                     (header::CACHE_CONTROL, "no-store".to_string()),
                 ],
                 buf,

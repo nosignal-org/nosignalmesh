@@ -34,6 +34,7 @@ export interface CatalogPack {
   blake3_root?: string;
   seeded_sites?: string[];
   layer_type?: string | null;
+  layer_kind?: string | null;
   overlays_base_packs?: string[];
 }
 
@@ -192,6 +193,20 @@ export interface SyncJob {
   peer_contributions?: Record<string, number>;
 }
 
+export interface ItemMetadataV1 {
+  schema?: string;
+  filename: string;
+  title?: string;
+  description?: string;
+  category?: string;
+  tags?: string[];
+  mime_type?: string;
+  license?: string;
+  author?: string;
+  visibility?: "link_only" | "catalog";
+  updated_at?: string;
+}
+
 export interface InventoryArchive {
   filename: string;
   title?: string;
@@ -204,6 +219,16 @@ export interface InventoryArchive {
   idx_tile_count?: number | null;
   valid_zim_header?: boolean;
   complete?: boolean;
+  mime_type?: string;
+  file_kind?: string;
+  description?: string;
+  category?: string;
+  tags?: string[];
+  license?: string;
+  author?: string;
+  visibility?: "link_only" | "catalog" | string;
+  ticket?: string;
+  download_url?: string;
 }
 
 export interface InventoryPayload {

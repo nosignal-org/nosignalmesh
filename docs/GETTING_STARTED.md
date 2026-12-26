@@ -58,19 +58,22 @@ chmod +x ./nosignalmesh-node
 ### 2. Start the Node (Zero Config, Zero Secrets)
 
 ```bash
-# Local-only loopback console on http://127.0.0.1:8094/mesh/
-./nosignalmesh-node --zim-dir ~/maps --no-open
-
-# Or expose the operator console + LAN drop plane to phones/tablets on your camp Wi-Fi:
+# Headless Raspberry Pi / Linux server — bind LAN console on http://<pi-ip>:8094/mesh/
+# (automatically enforces password-protected auth_required login + mobile mDNS-SD discovery):
 ./nosignalmesh-node \
   --zim-dir ~/maps \
   --listen 0.0.0.0:8094 \
-  --drop-listen 0.0.0.0:8095 \
   --site-name "field-kit-pi5" \
   --no-open
+
+# Optional: add a separate read-only LAN drop plane on :8095 for phones/tablets on camp Wi-Fi:
+#   --drop-listen 0.0.0.0:8095
+#
+# Local desktop/laptop only (no LAN access, zero password prompt via localhost_trusted):
+#   ./nosignalmesh-node --zim-dir ~/maps --listen 127.0.0.1:8094
 ```
 
-> **Security Note:** Binding `127.0.0.1:8094` uses `localhost_trusted` mode with zero password prompt. Binding `0.0.0.0:8094` automatically enforces PBKDF2 admin authentication and prints a one-time first-boot password to stdout.
+> **First-Boot Password & Security Note:** Binding `0.0.0.0:8094` automatically switches to password-protected `auth_required` mode, creates `<state-dir>/admin_auth.json` (`0600`), and prints a **one-time `admin` bootstrap password** to **stdout** on first boot (or `journalctl -u nosignalmesh -n 50` if running under systemd). Sign in at `http://<pi-ip>:8094/mesh/` and rotate to your own `>= 12`-char password on first login. *(Loopback `127.0.0.1:8094` is for local desktop installs only and logs a startup hint pointing headless operators to `--listen 0.0.0.0:8094`.)*
 
 ### 3. Pull Starter Packs & Open the Browser Map Viewer
 
@@ -79,13 +82,13 @@ Open **`http://<pi-ip>:8094/mesh/`** in any browser on your LAN:
 1. The node automatically verifies the Ed25519-signed bootstrap catalog (`655+` packs) over HTTPS/DoH with zero env vars.
 2. Choose a bundle under **Guided Downloads** (*World Basemap Only*, *Single Home State*, *Regional Outdoors*, or *Coastal Mariner*), verify free drive space via native `statvfs`, and click **Start Downloading & Seeding**.
 3. Packs stream concurrently via **HTTPS Range WebSeed (`packs.nosignalmaps.com`) + Iroh QUIC P2P**, verified byte-for-byte with 16 KiB BLAKE3, alongside `.zim.idx` spatial indices for mobile range slicing — and mount immediately into `/api/catalog.json` with zero restart.
-4. Click **Open Offline Map** to launch the air-gapped 3D viewer right from the Pi at `http://<pi-ip>:8094/content/openmapzim_viewer/index.html`, or point the NoSignalMaps Mobile app at `http://<pi-ip>:8095` over local Wi-Fi (auto-discovered via mDNS).
+4. Click **Open Offline Map** to launch the air-gapped 3D viewer right from the Pi at `http://<pi-ip>:8094/content/openmapzim_viewer/index.html`, or open the NoSignalMaps Mobile app on the same Wi-Fi (auto-discovered via mDNS on `:8094`, or `:8095` if `--drop-listen` is set).
 
 <p align="center">
   <img src="images/quickstart/05-mesh-console-rpi.webp" alt="NoSignalMesh Web Console on Raspberry Pi showing Guided Downloads, local offline map viewer, and statvfs storage guard" width="760" />
 </p>
 
-> Prefer Docker? Run `docker compose -f deploy/seeder-node/docker-compose.single.yml up -d` using `ghcr.io/nosignal-org/nosignalmesh-node:v0.1.0` (`linux/amd64`, `linux/arm64`, `linux/arm/v7`). See [`NOSIGNALMESH_GUIDE.md`](NOSIGNALMESH_GUIDE.md) for systemd units, bandwidth caps, and air-gapped relay modes.
+> **Prefer Docker?** Run `docker compose -f deploy/seeder-node/docker-compose.single.yml up -d` using `ghcr.io/nosignal-org/nosignalmesh-node:v0.1.0` (`linux/amd64`, `linux/arm64`, `linux/arm/v7`), which exposes `"8094:8094"` for LAN-authenticated operator access (or bind `"127.0.0.1:8094:8094"` for loopback-only). Grab the one-time first-boot `admin` password from **`docker compose -f deploy/seeder-node/docker-compose.single.yml logs nosignalmesh-node`** (or pre-seed `NOSIGNAL_ADMIN_INIT_PASSWORD`). See [`NOSIGNALMESH_GUIDE.md`](NOSIGNALMESH_GUIDE.md) for systemd units, bandwidth caps, and air-gapped relay modes.
 
 ---
 

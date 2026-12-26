@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,10 +10,13 @@ import {
   IconQr,
   IconRefresh,
   IconServer,
+  IconShare,
   IconShieldCheck,
   IconTerminal,
+  IconUpload,
 } from "@/components/icons";
 import { cn, formatBytes, formatShortTime, formatSpeed, formatUptime, truncateId } from "@/lib/utils";
+import { withDesktopTokenHeaders } from "@/lib/desktopToken";
 import type {
   BootstrapStatus,
   InventoryArchive,
@@ -206,60 +209,224 @@ export function SyncJobsCard({ jobs }: { jobs: SyncJob[] }) {
 export function InventoryCard({
   archives,
   verifiedCount,
+  apiFetch,
+  onShareFile,
+  onRefreshLive,
 }: {
   archives: InventoryArchive[];
   verifiedCount: number;
+  apiFetch: (url: string, options?: RequestInit) => Promise<Response>;
+  onShareFile: (archive: InventoryArchive) => void;
+  onRefreshLive: () => void;
 }) {
   const [filter, setFilter] = useState("");
+  const [uploading, setUploading] = useState(false);
+  const [uploadMsg, setUploadMsg] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
+  const [lastUploaded, setLastUploaded] = useState<InventoryArchive | null>(null);
+  const [descTitle, setDescTitle] = useState("");
+  const [descText, setDescText] = useState("");
+  const [descTags, setDescTags] = useState("");
+  const [descVisibility, setDescVisibility] = useState<"link_only" | "catalog">("link_only");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const q = filter.trim().toLowerCase();
   const filtered = !q
     ? archives
     : archives.filter((a) =>
-        [a.title, a.filename, a.region, a.project].join(" ").toLowerCase().includes(q)
+        [a.title, a.filename, a.region, a.project, a.file_kind, a.mime_type, (a.tags || []).join(" ")]
+          .join(" ")
+          .toLowerCase()
+          .includes(q)
       );
+
+  async function handleUploadFiles(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    setUploading(true);
+    setUploadMsg(null);
+    setLastUploaded(null);
+    let last: InventoryArchive | null = null;
+    try {
+      for (const file of Array.from(fileList)) {
+        const resp = await fetch("/api/mesh/files/upload?overwrite=1", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: withDesktopTokenHeaders({ "X-Filename": file.name }),
+          body: file,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setUploadMsg({
+            text: String(data.error || `Upload failed for ${file.name} (HTTP ${resp.status})`),
+            tone: "err",
+          });
+          continue;
+        }
+        const tags = descTags
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 12);
+        if (descTitle.trim() || descText.trim() || tags.length > 0 || descVisibility !== "link_only") {
+          await apiFetch(`/api/mesh/files/${encodeURIComponent(file.name)}/metadata`, {
+            method: "PUT",
+            body: JSON.stringify({
+              title: descTitle.trim() || undefined,
+              description: descText.trim() || undefined,
+              tags,
+              visibility: descVisibility,
+            }),
+          }).catch(() => {});
+        }
+        last = {
+          filename: String(data.filename || file.name),
+          title: descTitle.trim() || String(data.filename || file.name),
+          size_bytes: Number(data.size_bytes || file.size),
+          blake3_root: data.blake3_root ? String(data.blake3_root) : undefined,
+          ticket: data.ticket ? String(data.ticket) : undefined,
+          mime_type: data.mime_type ? String(data.mime_type) : undefined,
+          file_kind: data.file_kind ? String(data.file_kind) : undefined,
+          visibility: descVisibility,
+          tags,
+          complete: Boolean(data.indexed),
+        };
+      }
+      if (last) {
+        setLastUploaded(last);
+        setUploadMsg({
+          text: `Uploaded & BLAKE3-indexed ${last.filename} — ready to share via zero-IP ticket or QR.`,
+          tone: "ok",
+        });
+        setDescTitle("");
+        setDescText("");
+        setDescTags("");
+        onRefreshLive();
+      }
+    } catch {
+      setUploadMsg({ text: "Network error uploading file.", tone: "err" });
+    } finally {
+      setUploading(false);
+    }
+  }
 
   return (
     <Card aria-labelledby="inv-heading">
       <CardHeader>
         <CardTitle id="inv-heading">
           <IconDatabase className="size-4 text-primary" />
-          Seeded .zim Inventory
+          Seeded Files &amp; Archives
         </CardTitle>
         <div className="flex items-center gap-2 flex-wrap">
           <input
             type="search"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter archives…"
+            placeholder="Filter files or tags…"
             aria-label="Filter seeded inventory"
             className="h-7 w-[180px] rounded-[6px] border border-border bg-input px-2.5 text-[12px] text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary"
           />
+          <input
+            ref={fileInputRef}
+            id="any-file-upload-input"
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              handleUploadFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <Button
+            id="btn-upload-any-file"
+            size="xs"
+            variant="default"
+            disabled={uploading}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <IconUpload /> {uploading ? "Uploading…" : "Upload Any File"}
+          </Button>
           <Badge variant="outline" size="sm" radius="full" className="num">
-            {archives.length} archives{verifiedCount > 0 ? ` · ${verifiedCount} verified` : ""}
+            {archives.length} items{verifiedCount > 0 ? ` · ${verifiedCount} verified` : ""}
           </Badge>
         </div>
       </CardHeader>
+
+      <div className="px-4 py-2.5 border-b border-border bg-elevated/35 flex flex-col gap-2">
+        <details className="text-[12px]">
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+            Optional: Describe file before upload (title, description, tags, link-only vs catalog)
+          </summary>
+          <div className="mt-2 grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <input
+              type="text"
+              value={descTitle}
+              onChange={(e) => setDescTitle(e.target.value)}
+              placeholder="Title (optional)"
+              className="h-7 rounded-[6px] border border-border bg-input px-2 text-[12px] text-foreground"
+            />
+            <input
+              type="text"
+              value={descText}
+              onChange={(e) => setDescText(e.target.value)}
+              placeholder="Short description"
+              className="h-7 rounded-[6px] border border-border bg-input px-2 text-[12px] text-foreground"
+            />
+            <input
+              type="text"
+              value={descTags}
+              onChange={(e) => setDescTags(e.target.value)}
+              placeholder="Tags (comma-separated)"
+              className="h-7 rounded-[6px] border border-border bg-input px-2 text-[12px] text-foreground"
+            />
+            <select
+              value={descVisibility}
+              onChange={(e) =>
+                setDescVisibility(e.target.value === "catalog" ? "catalog" : "link_only")
+              }
+              className="h-7 rounded-[6px] border border-border bg-input px-2 text-[12px] text-foreground"
+            >
+              <option value="link_only">Link Only</option>
+              <option value="catalog">Catalog</option>
+            </select>
+          </div>
+        </details>
+
+        {uploadMsg ? (
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[12px]">
+            <span className={uploadMsg.tone === "err" ? "text-destructive" : "text-success"}>
+              {uploadMsg.text}
+            </span>
+            {lastUploaded ? (
+              <Button size="xs" variant="secondary" onClick={() => onShareFile(lastUploaded)}>
+                <IconShare /> Share Now
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-[12.5px]">
           <thead className="bg-elevated border-b border-border text-[11.5px] text-muted-foreground">
             <tr>
-              <th className="px-4 py-2 text-left font-semibold">Archive</th>
+              <th className="px-4 py-2 text-left font-semibold">File / Archive</th>
               <th className="px-4 py-2 text-right font-semibold">Size</th>
               <th className="px-4 py-2 text-right font-semibold">Tiles / Chunks</th>
-              <th className="px-4 py-2 text-left font-semibold">Header &amp; Status</th>
+              <th className="px-4 py-2 text-left font-semibold">Type &amp; Status</th>
+              <th className="px-4 py-2 text-right font-semibold">Share</th>
             </tr>
           </thead>
           <tbody>
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={4} className="py-7 text-center text-muted-foreground">
+                <td colSpan={5} className="py-7 text-center text-muted-foreground">
                   {archives.length > 0
                     ? "No archives match your filter."
-                    : "No seeded .zim archives found in downloads directory yet."}
+                    : "No seeded files yet. Upload any file or use Guided Downloads above."}
                 </td>
               </tr>
             ) : (
               filtered.map((a) => {
+                const isZim = a.filename.toLowerCase().endsWith(".zim");
                 const tiles =
                   a.idx_tile_count != null
                     ? `${Number(a.idx_tile_count).toLocaleString()} tiles`
@@ -278,6 +445,15 @@ export function InventoryCard({
                       <div className="text-[11px] font-mono text-muted-foreground truncate">
                         {a.filename}
                       </div>
+                      {a.tags && a.tags.length > 0 ? (
+                        <div className="flex items-center gap-1 mt-1 flex-wrap">
+                          {a.tags.slice(0, 3).map((tag) => (
+                            <Badge key={tag} variant="outline" size="xs">
+                              {tag}
+                            </Badge>
+                          ))}
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-4 py-2.5 text-right num text-prose whitespace-nowrap">
                       {formatBytes(a.size_bytes)}
@@ -288,15 +464,29 @@ export function InventoryCard({
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-1 flex-wrap">
                         <Badge
-                          variant={a.valid_zim_header ? "success-light" : "warning-light"}
+                          variant={isZim ? (a.valid_zim_header ? "success-light" : "warning-light") : "secondary"}
                           size="xs"
+                          title={a.mime_type || ""}
                         >
-                          {a.valid_zim_header ? "Header OK" : "Header ?"}
+                          {isZim ? (a.valid_zim_header ? "ZIM OK" : "ZIM ?") : a.file_kind || "file"}
                         </Badge>
                         <Badge variant={a.complete ? "info-light" : "outline"} size="xs">
                           {a.complete ? "Seeded" : "Indexing"}
                         </Badge>
+                        {a.visibility === "catalog" ? (
+                          <Badge variant="success-light" size="xs">Catalog</Badge>
+                        ) : null}
                       </div>
+                    </td>
+                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        data-testid="btn-share-file"
+                        onClick={() => onShareFile(a)}
+                      >
+                        <IconShare /> Share
+                      </Button>
                     </td>
                   </tr>
                 );

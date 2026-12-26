@@ -31,7 +31,14 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use axum::http::StatusCode;
-use bao_tree::{blake3, io::sync::decode_ranges, BaoTree, ChunkNum, ChunkRanges};
+use bao_tree::{
+    blake3,
+    io::{
+        outboard::PreOrderMemOutboard,
+        sync::{decode_ranges, outboard as build_bao_outboard},
+    },
+    BaoTree, ChunkNum, ChunkRanges,
+};
 use chrono::{DateTime, Datelike, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -466,6 +473,152 @@ fn presign_r2_get_resolved_key(
     })
 }
 
+/// Exact `bao-tree` pre-order `.outboard` byte length (without size prefix) for `BAO_CHUNK_GROUP_LOG = 4` (`16 KiB`).
+///
+/// Formula: `(max(1, ceil(size_bytes / 16_384)) - 1) * 64`.
+/// Strictly non-empty (`>= 64` bytes) for every file larger than `16_384` bytes.
+pub fn expected_bao_outboard_size(size_bytes: u64) -> u64 {
+    BaoTree::new(size_bytes, BAO_BLOCK_SIZE).outboard_size()
+}
+
+/// Validates that an `.outboard` byte length matches the exact 16 KiB Bao tree size for `size_bytes`.
+pub fn validate_outboard_size(size_bytes: u64, outboard_size_bytes: u64) -> Result<()> {
+    let expected = expected_bao_outboard_size(size_bytes);
+    if size_bytes > BAO_CHUNK_GROUP_BYTES as u64 && outboard_size_bytes == 0 {
+        bail!(
+            "outboard is empty for {size_bytes}-byte archive (> {BAO_CHUNK_GROUP_BYTES} B); expected {expected} bytes"
+        );
+    }
+    if outboard_size_bytes != expected {
+        bail!(
+            "outboard size mismatch: got {outboard_size_bytes} bytes, expected {expected} bytes for {size_bytes}-byte archive"
+        );
+    }
+    Ok(())
+}
+
+/// Result of verifying an on-disk archive + sibling `.outboard` pair against BLAKE3/Bao (`16 KiB` groups).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboardPreflightReport {
+    pub blake3_root: String,
+    pub size_bytes: u64,
+    pub expected_outboard_bytes: u64,
+    pub actual_outboard_bytes: u64,
+    pub chunk_group_bytes: usize,
+    pub verified: bool,
+}
+
+/// Verifies an on-disk archive and its sibling `.outboard` file against exact 16 KiB Bao tree structure and root.
+pub fn verify_archive_and_outboard_files(
+    archive_path: &Path,
+    outboard_path: &Path,
+    expected_root_hex: Option<&str>,
+) -> Result<OutboardPreflightReport> {
+    let archive_meta = fs::metadata(archive_path)
+        .with_context(|| format!("missing archive file {}", archive_path.display()))?;
+    if !archive_meta.is_file() {
+        bail!("archive path is not a regular file: {}", archive_path.display());
+    }
+    let size_bytes = archive_meta.len();
+    let expected_ob_bytes = expected_bao_outboard_size(size_bytes);
+
+    let ob_meta = fs::metadata(outboard_path).with_context(|| {
+        format!(
+            "missing required sibling outboard file {} for archive {} (expected {} bytes)",
+            outboard_path.display(),
+            archive_path.display(),
+            expected_ob_bytes
+        )
+    })?;
+    if !ob_meta.is_file() {
+        bail!("outboard path is not a regular file: {}", outboard_path.display());
+    }
+    let actual_ob_bytes = ob_meta.len();
+    validate_outboard_size(size_bytes, actual_ob_bytes)?;
+
+    let actual_ob = fs::read(outboard_path)
+        .with_context(|| format!("reading outboard {}", outboard_path.display()))?;
+    let tree = BaoTree::new(size_bytes, BAO_BLOCK_SIZE);
+    let mut computed_ob = vec![0u8; expected_ob_bytes as usize];
+    let mut mem_ob = PreOrderMemOutboard {
+        root: blake3::Hash::from([0u8; 32]),
+        tree,
+        data: computed_ob.as_mut_slice(),
+    };
+    let mut archive_file = fs::File::open(archive_path)
+        .with_context(|| format!("opening archive {}", archive_path.display()))?;
+    let root_hash = build_bao_outboard(&mut archive_file, tree, &mut mem_ob)
+        .with_context(|| format!("computing 16 KiB Bao outboard for {}", archive_path.display()))?;
+    let root_hex = hex::encode(root_hash.as_bytes());
+
+    if let Some(exp) = expected_root_hex {
+        let exp_norm = exp.trim().to_ascii_lowercase();
+        if exp_norm.len() != 64 || hex::decode(&exp_norm).is_err() {
+            bail!("invalid expected BLAKE3 root '{exp}'");
+        }
+        if root_hex != exp_norm {
+            bail!("BLAKE3 root mismatch: computed {root_hex}, expected {exp_norm}");
+        }
+    }
+
+    if actual_ob != computed_ob {
+        bail!(
+            "sibling outboard {} failed cryptographic Bao tree comparison against {}",
+            outboard_path.display(),
+            archive_path.display()
+        );
+    }
+
+    Ok(OutboardPreflightReport {
+        blake3_root: root_hex,
+        size_bytes,
+        expected_outboard_bytes: expected_ob_bytes,
+        actual_outboard_bytes: actual_ob_bytes,
+        chunk_group_bytes: BAO_CHUNK_GROUP_BYTES,
+        verified: true,
+    })
+}
+
+/// Validates that a [`SeedGatePackSpec`] carries a safe, properly suffixed `.outboard` object key.
+pub fn validate_pack_outboard_spec(spec: &SeedGatePackSpec) -> Result<String> {
+    let raw = spec
+        .outboard_object_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("pack is missing required sibling outboard_object_key")?;
+    let safe = if raw.contains('/') {
+        is_safe_object_key(raw)
+    } else {
+        is_safe_filename(raw)
+    };
+    if !safe {
+        bail!("unsafe outboard_object_key '{raw}'");
+    }
+    if !raw.ends_with(".outboard") {
+        bail!("outboard_object_key '{raw}' must end with '.outboard'");
+    }
+    Ok(raw.to_string())
+}
+
+/// Presigns BOTH a pack archive and its required sibling `.outboard` object key for R2 WebSeed parity.
+pub fn presign_r2_pack_with_outboard(
+    creds: &R2Credentials,
+    spec: &SeedGatePackSpec,
+    requested_ttl_s: u64,
+    now_utc: DateTime<Utc>,
+) -> Result<(PresignedGet, PresignedGet)> {
+    let ob_key = validate_pack_outboard_spec(spec)?;
+    let target_key = spec
+        .object_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&spec.filename);
+    let archive_presigned = presign_r2_get_key(creds, target_key, requested_ttl_s, now_utc)?;
+    let outboard_presigned = presign_r2_get_key(creds, &ob_key, requested_ttl_s, now_utc)?;
+    Ok((archive_presigned, outboard_presigned))
+}
+
 /// Runtime Seed-Gate configuration.
 #[derive(Clone)]
 pub struct SeedGateConfig {
@@ -481,6 +634,7 @@ pub struct SeedGateConfig {
     pub replay_window_s: i64,
     pub replay_cache_ttl_s: i64,
     pub sunset: bool,
+    pub require_outboard: bool,
     pub token_quota_bytes_30d: u64,
     pub seed_tokens: Vec<String>,
     pub max_class_a_ops_monthly: u64,
@@ -507,6 +661,7 @@ impl std::fmt::Debug for SeedGateConfig {
             .field("max_leases_per_peer_hour", &self.max_leases_per_peer_hour)
             .field("cf_analytics_api_token", &self.cf_analytics_api_token.as_ref().map(|_| "<redacted>"))
             .field("min_client_version", &self.min_client_version)
+            .field("require_outboard", &self.require_outboard)
             .finish()
     }
 }
@@ -526,6 +681,7 @@ impl Default for SeedGateConfig {
             replay_window_s: SEED_GATE_REPLAY_WINDOW_S,
             replay_cache_ttl_s: SEED_GATE_REPLAY_CACHE_TTL_S,
             sunset: false,
+            require_outboard: false,
             token_quota_bytes_30d: 0,
             seed_tokens: Vec::new(),
             max_class_a_ops_monthly: DEFAULT_R2_MAX_CLASS_A_OPS_MONTHLY,
@@ -622,6 +778,14 @@ impl SeedGateConfig {
                 .as_str(),
             "1" | "true" | "yes"
         );
+        let require_outboard = matches!(
+            std::env::var("R2_SEED_GATE_REQUIRE_OUTBOARD")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
 
         let max_class_a_ops_monthly = std::env::var("R2_MAX_CLASS_A_OPS_MONTHLY")
             .ok()
@@ -691,6 +855,7 @@ impl SeedGateConfig {
             replay_window_s: SEED_GATE_REPLAY_WINDOW_S,
             replay_cache_ttl_s: SEED_GATE_REPLAY_CACHE_TTL_S,
             sunset,
+            require_outboard,
             token_quota_bytes_30d,
             seed_tokens,
             max_class_a_ops_monthly,
@@ -817,6 +982,8 @@ pub struct SeedGatePackStatus {
     pub r2_leases_active: usize,
     pub r2_bytes_leased_30d: u64,
     pub archive_org_available: bool,
+    pub outboard_configured: bool,
+    pub expected_outboard_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1308,6 +1475,51 @@ impl SeedGateEngine {
         g.packs.insert(spec.filename.clone(), spec);
     }
 
+    /// Preflights an on-disk archive + sibling `.outboard` pair against BLAKE3/Bao (`16 KiB` groups),
+    /// guarantees a valid `outboard_object_key`, and registers the pack only if verification passes.
+    pub fn register_pack_verified(
+        &self,
+        mut spec: SeedGatePackSpec,
+        archive_path: &Path,
+        outboard_path: &Path,
+    ) -> Result<OutboardPreflightReport> {
+        if !is_safe_filename(&spec.filename) {
+            bail!("unsafe filename '{}' for Seed-Gate pack", spec.filename);
+        }
+        let report = verify_archive_and_outboard_files(
+            archive_path,
+            outboard_path,
+            Some(&spec.blake3_root),
+        )?;
+        if report.size_bytes != spec.size_bytes {
+            bail!(
+                "pack '{}' size mismatch: manifest={} bytes, disk={} bytes",
+                spec.filename,
+                spec.size_bytes,
+                report.size_bytes
+            );
+        }
+        if spec
+            .outboard_object_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            let base_key = spec
+                .object_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&spec.filename);
+            spec.outboard_object_key = Some(format!("{base_key}.outboard"));
+        }
+        let _ = validate_pack_outboard_spec(&spec)?;
+        let mut g = self.inner.lock();
+        g.packs.insert(spec.filename.clone(), spec);
+        Ok(report)
+    }
+
     pub fn register_token(&self, token: impl Into<String>, quota_bytes_30d: u64) {
         let mut g = self.inner.lock();
         g.tokens.insert(
@@ -1407,6 +1619,8 @@ impl SeedGateEngine {
                 r2_leases_active: active_leases,
                 r2_bytes_leased_30d: bytes_30d,
                 archive_org_available: spec.archive_org_available,
+                outboard_configured: validate_pack_outboard_spec(spec).is_ok(),
+                expected_outboard_size_bytes: expected_bao_outboard_size(spec.size_bytes),
             });
         }
         let eff_a = g.ops_budget.effective_class_a();
@@ -1761,7 +1975,7 @@ impl SeedGateEngine {
         }
 
         // 6. R2 enabled check (503 seed_gate_disabled).
-        let (r2_creds, presign_max_s, starter_ttl_s, saturation_threshold, audit_alpn, audit_chunk_count, audit_timeout) = {
+        let (r2_creds, presign_max_s, starter_ttl_s, saturation_threshold, audit_alpn, audit_chunk_count, audit_timeout, require_outboard) = {
             let g = self.inner.lock();
             if !g.cfg.r2_enabled() {
                 return self.deny(
@@ -1778,6 +1992,7 @@ impl SeedGateEngine {
                 g.cfg.audit_alpn.clone(),
                 g.cfg.audit_chunk_count,
                 Duration::from_millis(g.cfg.audit_timeout_ms),
+                g.cfg.require_outboard,
             )
         };
 
@@ -1794,6 +2009,33 @@ impl SeedGateEngine {
                     );
                 }
             }
+        };
+
+        // 7a. Sibling `.outboard` key preflight (fail-fast before dialing/presigning).
+        let validated_outboard_key: Option<String> = match spec
+            .outboard_object_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(_) => match validate_pack_outboard_spec(&spec) {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    return self.deny(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid_outboard_key",
+                        format!("Pack outboard_object_key failed preflight: {e}"),
+                    );
+                }
+            },
+            None if require_outboard => {
+                return self.deny(
+                    StatusCode::PRECONDITION_FAILED,
+                    "outboard_missing",
+                    "Pack is missing required sibling .outboard object key for 16 KiB Bao WebSeed verification.",
+                );
+            }
+            None => None,
         };
 
         // 7b. Monthly Cloudflare R2 Class A / Class B hard-cap shutoff (503 r2_ops_budget_exceeded).
@@ -2078,11 +2320,19 @@ impl SeedGateEngine {
                 );
             }
         };
-        let outboard_presigned = spec
-            .outboard_object_key
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|ok| presign_r2_get_key(&r2_creds, ok, presign_max_s, now_utc).ok());
+        let outboard_presigned = match validated_outboard_key.as_deref() {
+            Some(ok) => match presign_r2_get_key(&r2_creds, ok, presign_max_s, now_utc) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    return self.deny(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "invalid_outboard_key",
+                        format!("Failed to presign sibling .outboard object key: {e}"),
+                    );
+                }
+            },
+            None => None,
+        };
 
         let mut lease_rand = [0u8; 10];
         thread_rng().fill_bytes(&mut lease_rand);
@@ -2187,9 +2437,13 @@ impl SeedGateEngine {
 pub struct ArchiveWaveEntry {
     pub filename: String,
     pub idx_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outboard_filename: Option<String>,
     pub blake3_root: String,
     pub size_bytes: u64,
     pub idx_size_bytes: u64,
+    #[serde(default)]
+    pub outboard_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2206,8 +2460,8 @@ pub struct WaveValidationReport {
     pub errors: Vec<String>,
 }
 
-/// Validates that every `archive.org` wave item is strictly `< 70 GB`, pairs `.zim` + `.zim.idx`,
-/// and carries a valid 64-hex `BLAKE3` root.
+/// Validates that every `archive.org` wave item is strictly `< 70 GB`, pairs `.zim` + `.zim.idx` +
+/// exact 16 KiB Bao sibling `.outboard`, and carries a valid 64-hex `BLAKE3` root.
 pub fn validate_archive_waves(waves: &[ArchiveWave]) -> WaveValidationReport {
     let mut errors = Vec::new();
     let mut max_wave_bytes = 0u64;
@@ -2239,6 +2493,24 @@ pub fn validate_archive_waves(waves: &[ArchiveWave]) -> WaveValidationReport {
                     ));
                 }
             }
+            let expected_ob_name = format!("{}.outboard", entry.filename);
+            let expected_ob_size = expected_bao_outboard_size(entry.size_bytes);
+            match entry.outboard_filename.as_deref() {
+                Some(ob) if ob == expected_ob_name => {
+                    if let Err(err) = validate_outboard_size(entry.size_bytes, entry.outboard_size_bytes) {
+                        errors.push(format!(
+                            "wave '{}': '{}' invalid sibling '{}': {}",
+                            wave.wave_id, entry.filename, expected_ob_name, err
+                        ));
+                    }
+                }
+                _ => {
+                    errors.push(format!(
+                        "wave '{}': '{}' missing paired sibling '{}' (expected {} bytes)",
+                        wave.wave_id, entry.filename, expected_ob_name, expected_ob_size
+                    ));
+                }
+            }
             if entry.blake3_root.len() != 64 || hex::decode(&entry.blake3_root).is_err() {
                 errors.push(format!(
                     "wave '{}': '{}' has invalid 64-hex BLAKE3 root",
@@ -2247,7 +2519,8 @@ pub fn validate_archive_waves(waves: &[ArchiveWave]) -> WaveValidationReport {
             }
             total = total
                 .saturating_add(entry.size_bytes)
-                .saturating_add(entry.idx_size_bytes);
+                .saturating_add(entry.idx_size_bytes)
+                .saturating_add(entry.outboard_size_bytes);
         }
         if total > max_wave_bytes {
             max_wave_bytes = total;
@@ -2989,6 +3262,7 @@ mod tests {
                     size_bytes: 32_768,
                     endpoint_id: id.node_id,
                     ticket: uri,
+                    ..Default::default()
                 }],
                 catalog_seq: None,
                 expires_at: None,
@@ -3004,27 +3278,33 @@ mod tests {
 
     #[test]
     fn sg12_archive_wave_validator_and_sunset_readiness() {
+        let valid_size = 40_000_000_000u64;
         let valid_waves = vec![ArchiveWave {
             wave_id: "wave-01".to_string(),
             entries: vec![ArchiveWaveEntry {
                 filename: "nosignal_terrain_alpha_2026-12.zim".to_string(),
                 idx_filename: Some("nosignal_terrain_alpha_2026-12.zim.idx".to_string()),
+                outboard_filename: Some("nosignal_terrain_alpha_2026-12.zim.outboard".to_string()),
                 blake3_root: "aa".repeat(32),
-                size_bytes: 40_000_000_000,
+                size_bytes: valid_size,
                 idx_size_bytes: 50_000_000,
+                outboard_size_bytes: expected_bao_outboard_size(valid_size),
             }],
         }];
         let rep = validate_archive_waves(&valid_waves);
         assert!(rep.valid, "errors={:?}", rep.errors);
 
+        let oversized_size = 70_000_000_000u64;
         let oversized_waves = vec![ArchiveWave {
             wave_id: "wave-big".to_string(),
             entries: vec![ArchiveWaveEntry {
                 filename: "nosignal_terrain_big_2026-12.zim".to_string(),
                 idx_filename: Some("nosignal_terrain_big_2026-12.zim.idx".to_string()),
+                outboard_filename: Some("nosignal_terrain_big_2026-12.zim.outboard".to_string()),
                 blake3_root: "bb".repeat(32),
-                size_bytes: 70_000_000_000,
+                size_bytes: oversized_size,
                 idx_size_bytes: 1_024,
+                outboard_size_bytes: expected_bao_outboard_size(oversized_size),
             }],
         }];
         assert!(!validate_archive_waves(&oversized_waves).valid);
@@ -3392,5 +3672,370 @@ mod tests {
             .await;
         assert_eq!(st_rl, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(val_rl["reason"], "peer_rate_limited");
+    }
+
+    #[test]
+    fn outboard_size_formula_and_file_preflight_verification() {
+        // Exact 16 KiB Bao outboard length formula: (max(1, ceil(size / 16384)) - 1) * 64
+        for (size, expected) in [
+            (0u64, 0u64),
+            (1, 0),
+            (16_384, 0),
+            (16_385, 64),
+            (32_768, 64),
+            (48_000, 128),
+            (65_536, 192),
+            (81_920, 256),
+            (114_689, 448),
+            (1_048_576, 63 * 64),
+        ] {
+            assert_eq!(
+                expected_bao_outboard_size(size),
+                expected,
+                "outboard formula mismatch for size={size}"
+            );
+            assert!(validate_outboard_size(size, expected).is_ok());
+            if size > BAO_CHUNK_GROUP_BYTES as u64 {
+                assert!(validate_outboard_size(size, 0).is_err());
+                assert!(validate_outboard_size(size, expected - 1).is_err());
+                assert!(validate_outboard_size(size, expected + 64).is_err());
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let store = BlobStore::open(dir.path().join("blobs")).unwrap();
+        // Deterministic multi-group payload (non-power-of-2: 5 groups = 81_920 B -> 256 B outboard)
+        let payload: Vec<u8> = (0..81_920usize)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        let (root, _meta) = store.import_bytes(&payload).unwrap();
+        let root_hex = hex::encode(root);
+        let paths = store.blob_paths(&root);
+
+        let zim_path = dir.path().join("nosignal_terrain_test_2026-12.zim");
+        let ob_path = dir.path().join("nosignal_terrain_test_2026-12.zim.outboard");
+        fs::write(&zim_path, &payload).unwrap();
+        fs::copy(&paths.outboard_path, &ob_path).unwrap();
+
+        let report =
+            verify_archive_and_outboard_files(&zim_path, &ob_path, Some(&root_hex)).unwrap();
+        assert!(report.verified);
+        assert_eq!(report.blake3_root, root_hex);
+        assert_eq!(report.expected_outboard_bytes, 256);
+        assert_eq!(report.actual_outboard_bytes, 256);
+
+        // Wrong expected BLAKE3 root -> rejected loudly.
+        assert!(verify_archive_and_outboard_files(&zim_path, &ob_path, Some(&"00".repeat(32))).is_err());
+
+        // Single-bit corrupted outboard -> rejected loudly.
+        let mut corrupt_ob = fs::read(&ob_path).unwrap();
+        corrupt_ob[12] ^= 0x01;
+        let corrupt_path = dir.path().join("corrupt.outboard");
+        fs::write(&corrupt_path, &corrupt_ob).unwrap();
+        assert!(verify_archive_and_outboard_files(&zim_path, &corrupt_path, Some(&root_hex)).is_err());
+
+        // Truncated outboard -> rejected loudly.
+        let trunc_path = dir.path().join("trunc.outboard");
+        fs::write(&trunc_path, &corrupt_ob[..128]).unwrap();
+        assert!(verify_archive_and_outboard_files(&zim_path, &trunc_path, Some(&root_hex)).is_err());
+
+        // Missing outboard -> rejected loudly.
+        let missing_path = dir.path().join("does_not_exist.outboard");
+        assert!(verify_archive_and_outboard_files(&zim_path, &missing_path, Some(&root_hex)).is_err());
+
+        // Cross-language byte-for-byte parity vectors with Python `terrazim.mesh.outboard_verify`
+        // across 1, 2, 3, 5, and 8 chunk groups (both aligned and partial final chunks/groups).
+        let parity_vectors = [
+            (
+                16_384usize,
+                0usize,
+                "7f79dfa26b7aab81e5ba47e572ea3bba6dc966cd19fe430dd358705628d086c5",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                16_385usize,
+                64usize,
+                "7c8f7a745accdbc3e52d9b3753600a6e6b6abb0f247a5bbd7be19b982965b184",
+                "f9d63f738ba766b348bbac6d0d8cc58344315f64b43fdbe54760e23d4f57e6e9",
+            ),
+            (
+                32_768usize,
+                64usize,
+                "9ee770735bbd3b9c7e430aa3328561b3ffccb416b0d51de98bc83808f08c8102",
+                "2a773481c74e27db47905e9cab33f8448b22ad0d99df2c2e1361b2a717dd14d0",
+            ),
+            (
+                48_000usize,
+                128usize,
+                "08b8da4cd9df410e0117d95590f995c544f08646300684db34d97f60aaa0ac4b",
+                "0ee21cf9043815143a72b76b4466fedd1ae7c6b0fbd28d0edd86d62d29978752",
+            ),
+            (
+                81_920usize,
+                256usize,
+                "145a2fff19578967443c66fb625111eab61ebb2ff94ba64a69f88054e77750ff",
+                "48debfc7888debd42f5ab4150000c3fc7f0bb7a94ad4449841709b33eca29cd7",
+            ),
+            (
+                114_689usize,
+                448usize,
+                "a3386cae1a0ba12e3d7e48649017bb9af998bd4e986cfe21cd6415f7cc5e1b0c",
+                "f33dff954fe5f6a332226e996b8d096f53fe5c1e6553126e29c7a052fb2264dc",
+            ),
+        ];
+        for (len, exp_ob_len, exp_root, exp_ob_sha256) in parity_vectors {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+                .collect();
+            let (vec_root, _) = store.import_bytes(&data).unwrap();
+            assert_eq!(hex::encode(vec_root), exp_root, "root mismatch for len={len}");
+            let ob_bytes = fs::read(store.blob_paths(&vec_root).outboard_path).unwrap();
+            assert_eq!(ob_bytes.len(), exp_ob_len, "outboard len mismatch for len={len}");
+            let actual_ob_sha = hex::encode(Sha256::digest(&ob_bytes));
+            assert_eq!(
+                actual_ob_sha, exp_ob_sha256,
+                "pre-order outboard byte parity mismatch for len={len}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_gate_require_outboard_enforces_preflight_and_presigns_sibling() {
+        let dir = TempDir::new().unwrap();
+        let peer = NodeIdentity::load_or_create(dir.path(), "peer_ob.json").unwrap();
+        let store = BlobStore::open(dir.path().join("blobs")).unwrap();
+        let payload: Vec<u8> = (0..49_152usize)
+            .map(|i| ((i.wrapping_mul(13).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let (root, _meta) = store.import_bytes(&payload).unwrap();
+        let root_hex = hex::encode(root);
+        let paths = store.blob_paths(&root);
+
+        let zim_path = dir.path().join("verified_pack.zim");
+        let ob_path = dir.path().join("verified_pack.zim.outboard");
+        fs::write(&zim_path, &payload).unwrap();
+        fs::copy(&paths.outboard_path, &ob_path).unwrap();
+
+        let eng = SeedGateEngine::new(
+            SeedGateConfig {
+                r2_creds: Some(sample_creds()),
+                require_outboard: true,
+                ..Default::default()
+            },
+            Arc::new(MockProber {
+                reachable: AtomicBool::new(true),
+                audit_ok: AtomicBool::new(true),
+            }),
+        );
+
+        // Pack registered WITHOUT outboard_object_key -> 412 outboard_missing when require_outboard=true.
+        eng.register_pack(SeedGatePackSpec {
+            filename: "missing_ob_pack.zim".to_string(),
+            blake3_root: root_hex.clone(),
+            size_bytes: payload.len() as u64,
+            archive_org_available: false,
+            object_key: None,
+            outboard_object_key: None,
+        });
+        let now = Utc::now();
+        let req_missing = make_signed_request(
+            &peer,
+            "missing_ob_pack.zim",
+            &root_hex,
+            "nonce_ob_0001_aaaa",
+            now,
+            "internet_mesh",
+            "default",
+            None,
+        );
+        let (st_m, val_m) = eng
+            .evaluate_lease(&serde_json::to_string(&req_missing).unwrap(), now)
+            .await;
+        assert_eq!(st_m, StatusCode::PRECONDITION_FAILED, "body={val_m}");
+        assert_eq!(val_m["reason"], "outboard_missing");
+        assert!(val_m.get("presigned_url").is_none());
+
+        // Pack registered with unsafe outboard_object_key -> 500 invalid_outboard_key (never silently ignored).
+        eng.register_pack(SeedGatePackSpec {
+            filename: "unsafe_ob_pack.zim".to_string(),
+            blake3_root: root_hex.clone(),
+            size_bytes: payload.len() as u64,
+            archive_org_available: false,
+            object_key: None,
+            outboard_object_key: Some("../escape.outboard".to_string()),
+        });
+        let req_unsafe = make_signed_request(
+            &peer,
+            "unsafe_ob_pack.zim",
+            &root_hex,
+            "nonce_ob_0002_aaaa",
+            now,
+            "internet_mesh",
+            "default",
+            None,
+        );
+        let (st_u, val_u) = eng
+            .evaluate_lease(&serde_json::to_string(&req_unsafe).unwrap(), now)
+            .await;
+        assert_eq!(st_u, StatusCode::INTERNAL_SERVER_ERROR, "body={val_u}");
+        assert_eq!(val_u["reason"], "invalid_outboard_key");
+
+        // Verified registration rejects missing/corrupted outboard on disk.
+        let missing_ob_disk = dir.path().join("nope.outboard");
+        assert!(eng
+            .register_pack_verified(
+                SeedGatePackSpec {
+                    filename: "verified_pack.zim".to_string(),
+                    blake3_root: root_hex.clone(),
+                    size_bytes: payload.len() as u64,
+                    archive_org_available: true,
+                    object_key: Some("packs/maps/terrain/2026-12/verified_pack.zim".to_string()),
+                    outboard_object_key: None,
+                },
+                &zim_path,
+                &missing_ob_disk,
+            )
+            .is_err());
+
+        // Verified registration succeeds, auto-derives sibling `.outboard` key, and lease presigns BOTH URLs.
+        let report = eng
+            .register_pack_verified(
+                SeedGatePackSpec {
+                    filename: "verified_pack.zim".to_string(),
+                    blake3_root: root_hex.clone(),
+                    size_bytes: payload.len() as u64,
+                    archive_org_available: true,
+                    object_key: Some("packs/maps/terrain/2026-12/verified_pack.zim".to_string()),
+                    outboard_object_key: None,
+                },
+                &zim_path,
+                &ob_path,
+            )
+            .unwrap();
+        assert!(report.verified);
+        assert_eq!(report.actual_outboard_bytes, 128);
+
+        let status = eng.status(now);
+        let verified_status = status
+            .packs
+            .iter()
+            .find(|p| p.filename == "verified_pack.zim")
+            .unwrap();
+        assert!(verified_status.outboard_configured);
+        assert_eq!(verified_status.expected_outboard_size_bytes, 128);
+
+        let req_ok = make_signed_request(
+            &peer,
+            "verified_pack.zim",
+            &root_hex,
+            "nonce_ob_0003_aaaa",
+            now,
+            "internet_mesh",
+            "default",
+            None,
+        );
+        let (st_ok, val_ok) = eng
+            .evaluate_lease(&serde_json::to_string(&req_ok).unwrap(), now)
+            .await;
+        assert_eq!(st_ok, StatusCode::OK, "body={val_ok}");
+        assert!(val_ok["presigned_url"]
+            .as_str()
+            .unwrap()
+            .contains("/packs/maps/terrain/2026-12/verified_pack.zim?"));
+        assert!(val_ok["outboard_presigned_url"]
+            .as_str()
+            .unwrap()
+            .contains("/packs/maps/terrain/2026-12/verified_pack.zim.outboard?"));
+        assert_eq!(
+            val_ok["outboard_object_key"].as_str(),
+            Some("packs/maps/terrain/2026-12/verified_pack.zim.outboard")
+        );
+
+        // presign_r2_pack_with_outboard rejects missing outboard_object_key and succeeds when present.
+        let bad_spec = SeedGatePackSpec {
+            filename: "verified_pack.zim".to_string(),
+            blake3_root: root_hex.clone(),
+            size_bytes: payload.len() as u64,
+            archive_org_available: true,
+            object_key: Some("packs/maps/terrain/2026-12/verified_pack.zim".to_string()),
+            outboard_object_key: None,
+        };
+        assert!(presign_r2_pack_with_outboard(&sample_creds(), &bad_spec, 300, now).is_err());
+        let good_spec = SeedGatePackSpec {
+            outboard_object_key: Some(
+                "packs/maps/terrain/2026-12/verified_pack.zim.outboard".to_string(),
+            ),
+            ..bad_spec
+        };
+        let (p_arc, p_ob) =
+            presign_r2_pack_with_outboard(&sample_creds(), &good_spec, 300, now).unwrap();
+        assert_eq!(p_arc.object_key, "packs/maps/terrain/2026-12/verified_pack.zim");
+        assert_eq!(
+            p_ob.object_key,
+            "packs/maps/terrain/2026-12/verified_pack.zim.outboard"
+        );
+    }
+
+    #[test]
+    fn archive_wave_validator_rejects_missing_and_truncated_outboard() {
+        let size = 65_536u64;
+        let expected_ob = expected_bao_outboard_size(size); // 192 bytes
+
+        // Missing outboard_filename -> rejected.
+        let missing = vec![ArchiveWave {
+            wave_id: "wave-missing-ob".to_string(),
+            entries: vec![ArchiveWaveEntry {
+                filename: "pack.zim".to_string(),
+                idx_filename: Some("pack.zim.idx".to_string()),
+                outboard_filename: None,
+                blake3_root: "aa".repeat(32),
+                size_bytes: size,
+                idx_size_bytes: 1_024,
+                outboard_size_bytes: 0,
+            }],
+        }];
+        let rep_missing = validate_archive_waves(&missing);
+        assert!(!rep_missing.valid);
+        assert!(rep_missing
+            .errors
+            .iter()
+            .any(|e| e.contains("pack.zim.outboard")));
+
+        // Truncated outboard_size_bytes -> rejected.
+        let truncated = vec![ArchiveWave {
+            wave_id: "wave-trunc-ob".to_string(),
+            entries: vec![ArchiveWaveEntry {
+                filename: "pack.zim".to_string(),
+                idx_filename: Some("pack.zim.idx".to_string()),
+                outboard_filename: Some("pack.zim.outboard".to_string()),
+                blake3_root: "aa".repeat(32),
+                size_bytes: size,
+                idx_size_bytes: 1_024,
+                outboard_size_bytes: expected_ob - 64,
+            }],
+        }];
+        let rep_trunc = validate_archive_waves(&truncated);
+        assert!(!rep_trunc.valid);
+        assert!(rep_trunc
+            .errors
+            .iter()
+            .any(|e| e.contains("outboard size mismatch")));
+
+        // Valid sibling .outboard -> accepted and included in max_wave_bytes.
+        let valid = vec![ArchiveWave {
+            wave_id: "wave-valid-ob".to_string(),
+            entries: vec![ArchiveWaveEntry {
+                filename: "pack.zim".to_string(),
+                idx_filename: Some("pack.zim.idx".to_string()),
+                outboard_filename: Some("pack.zim.outboard".to_string()),
+                blake3_root: "aa".repeat(32),
+                size_bytes: size,
+                idx_size_bytes: 1_024,
+                outboard_size_bytes: expected_ob,
+            }],
+        }];
+        let rep_valid = validate_archive_waves(&valid);
+        assert!(rep_valid.valid, "errors={:?}", rep_valid.errors);
+        assert_eq!(rep_valid.max_wave_bytes, size + 1_024 + expected_ob);
     }
 }

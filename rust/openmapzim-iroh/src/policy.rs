@@ -158,6 +158,22 @@ pub const MAX_TRACKED_PEERS: usize = 512;
 /// Maximum age of an idle peer metric entry before TTL eviction (24 hours).
 pub const PEER_TTL_SECS: i64 = 24 * 3600;
 
+/// RFC 6817 Section 3.4.1 rolling baseline history: 10 one-minute minimum RTT buckets.
+pub const LEDBAT_BASE_HISTORY_MINUTES: usize = 10;
+
+/// Duration of each rolling baseline bucket in seconds (RFC 6817 one-minute granularity).
+pub const LEDBAT_BASE_BUCKET_SECS: i64 = 60;
+
+/// Minimum dynamic pacing floor (KiB/s) when LEDBAT backoff engages on an uncapped (`0 KiB/s`)
+/// uplink (one 16 KiB Bao chunk group per second) so transfers yield without completely stalling.
+pub const LEDBAT_UNCAPPED_FLOOR_KIB_S: u64 = 16;
+
+/// Sliding window duration (seconds) for estimating observed WAN upload throughput on uncapped nodes.
+const WAN_UPLOAD_RATE_WINDOW_SECS: u64 = 5;
+
+/// Coalescing granularity (ms) for WAN upload rate samples to keep memory O(1).
+const WAN_UPLOAD_RATE_COALESCE_MS: u128 = 100;
+
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const BWPROBE_HARD_MAX_DURATION_S: f64 = 3.0;
@@ -434,16 +450,32 @@ impl Default for QuotaUsage {
     }
 }
 
+/// One-minute minimum RTT bucket for RFC 6817-style rolling baseline tracking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BaseRttBucket {
+    /// Minute bucket index (`unix_timestamp_secs.div_euclid(LEDBAT_BASE_BUCKET_SECS)`).
+    pub bucket_minute: i64,
+    /// Minimum RTT (ms) observed during this minute bucket.
+    pub min_rtt_ms: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LedbatState {
     pub enabled: bool,
     pub target_rtt_ms: f64,
     pub backoff_factor: f64,
     pub observed_rtt_p50_ms: f64,
     pub observed_rtt_p95_ms: f64,
+    #[serde(default)]
+    pub base_rtt_ms: f64,
+    #[serde(default)]
+    pub queuing_delay_ms: f64,
     pub backoff_active: bool,
     pub aimd_scale: f64,
     pub samples: VecDeque<f64>,
+    #[serde(default)]
+    pub base_rtt_buckets: VecDeque<BaseRttBucket>,
 }
 
 impl Default for LedbatState {
@@ -454,27 +486,141 @@ impl Default for LedbatState {
             backoff_factor: 0.7,
             observed_rtt_p50_ms: 0.0,
             observed_rtt_p95_ms: 0.0,
+            base_rtt_ms: 0.0,
+            queuing_delay_ms: 0.0,
             backoff_active: false,
             aimd_scale: 1.0,
             samples: VecDeque::with_capacity(64),
+            base_rtt_buckets: VecDeque::with_capacity(LEDBAT_BASE_HISTORY_MINUTES),
         }
     }
 }
 
 impl LedbatState {
-    pub fn record_rtt(&mut self, rtt_ms: f64, target_rtt_ms: f64, backoff_factor: f64, enabled: bool) {
+    /// Records an RTT sample at the current wall-clock time using RFC 6817-style queuing-delay
+    /// delta (`queuing_delay_ms = (rtt_ms - base_rtt_ms).max(0.0) > target_rtt_ms`).
+    pub fn record_rtt(
+        &mut self,
+        rtt_ms: f64,
+        target_rtt_ms: f64,
+        backoff_factor: f64,
+        enabled: bool,
+    ) {
+        self.record_rtt_at(
+            rtt_ms,
+            target_rtt_ms,
+            backoff_factor,
+            enabled,
+            Utc::now().timestamp(),
+        );
+    }
+
+    /// Deterministic timestamped variant of [`Self::record_rtt`].
+    ///
+    /// Tracks a rolling 10-minute minimum baseline (`base_rtt_ms`) across one-minute buckets
+    /// (RFC 6817 Section 3.4.1) so stale baselines expire gracefully when routing changes while
+    /// sustained multi-second bufferbloat does not poison the baseline.
+    pub fn record_rtt_at(
+        &mut self,
+        rtt_ms: f64,
+        target_rtt_ms: f64,
+        backoff_factor: f64,
+        enabled: bool,
+        now_unix_s: i64,
+    ) {
         self.enabled = enabled;
-        self.target_rtt_ms = target_rtt_ms;
-        self.backoff_factor = backoff_factor;
+        let eff_target = if target_rtt_ms.is_finite() && target_rtt_ms > 0.0 {
+            target_rtt_ms
+        } else {
+            100.0
+        };
+        let eff_bf = if backoff_factor.is_finite() && backoff_factor > 0.0 && backoff_factor < 1.0 {
+            backoff_factor
+        } else {
+            0.7
+        };
+        self.target_rtt_ms = eff_target;
+        self.backoff_factor = eff_bf;
+
         if !rtt_ms.is_finite() || rtt_ms < 0.0 {
             return;
         }
+
+        let bucket_minute = now_unix_s.div_euclid(LEDBAT_BASE_BUCKET_SECS);
+        let min_valid_minute = bucket_minute - (LEDBAT_BASE_HISTORY_MINUTES as i64 - 1);
+
+        // Migrate legacy persisted LedbatState (missing `base_rtt_buckets`) without losing baseline.
+        if self.base_rtt_buckets.is_empty() {
+            let seed_min = self
+                .samples
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .min_by(|a, b| a.total_cmp(b))
+                .or_else(|| {
+                    if self.base_rtt_ms.is_finite() && self.base_rtt_ms > 0.0 {
+                        Some(self.base_rtt_ms)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(legacy_min) = seed_min {
+                self.base_rtt_buckets.push_back(BaseRttBucket {
+                    bucket_minute,
+                    min_rtt_ms: legacy_min,
+                });
+            }
+        }
+
+        // Retain only valid buckets within the rolling [min_valid_minute, bucket_minute] window.
+        self.base_rtt_buckets.retain(|b| {
+            b.bucket_minute >= min_valid_minute
+                && b.bucket_minute <= bucket_minute
+                && b.min_rtt_ms.is_finite()
+                && b.min_rtt_ms >= 0.0
+        });
+
+        if let Some(back) = self.base_rtt_buckets.back_mut() {
+            if back.bucket_minute == bucket_minute {
+                if rtt_ms < back.min_rtt_ms {
+                    back.min_rtt_ms = rtt_ms;
+                }
+            } else {
+                self.base_rtt_buckets.push_back(BaseRttBucket {
+                    bucket_minute,
+                    min_rtt_ms: rtt_ms,
+                });
+            }
+        } else {
+            self.base_rtt_buckets.push_back(BaseRttBucket {
+                bucket_minute,
+                min_rtt_ms: rtt_ms,
+            });
+        }
+        while self.base_rtt_buckets.len() > LEDBAT_BASE_HISTORY_MINUTES {
+            self.base_rtt_buckets.pop_front();
+        }
+
+        let base_rtt = self
+            .base_rtt_buckets
+            .iter()
+            .map(|b| b.min_rtt_ms)
+            .min_by(|a, b| a.total_cmp(b))
+            .unwrap_or(rtt_ms);
+        self.base_rtt_ms = base_rtt;
+        self.queuing_delay_ms = (rtt_ms - base_rtt).max(0.0);
+
         if self.samples.len() >= 64 {
             self.samples.pop_front();
         }
         self.samples.push_back(rtt_ms);
 
-        let mut sorted: Vec<f64> = self.samples.iter().copied().collect();
+        let mut sorted: Vec<f64> = self
+            .samples
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
         if !sorted.is_empty() {
             self.observed_rtt_p50_ms = sorted[sorted.len() / 2];
@@ -482,9 +628,9 @@ impl LedbatState {
             self.observed_rtt_p95_ms = sorted[p95_idx.saturating_sub(1).min(sorted.len() - 1)];
         }
 
-        if enabled && rtt_ms > target_rtt_ms {
+        if enabled && self.queuing_delay_ms > eff_target {
             self.backoff_active = true;
-            self.aimd_scale = (self.aimd_scale * backoff_factor).max(0.1);
+            self.aimd_scale = (self.aimd_scale * eff_bf).max(0.1);
         } else if enabled {
             self.aimd_scale = (self.aimd_scale + 0.05).min(1.0);
             if self.aimd_scale >= 0.99 {
@@ -497,11 +643,44 @@ impl LedbatState {
         }
     }
 
+    /// Backward-compatible rate scaling for explicitly configured caps (`configured_kib_s > 0`).
+    /// For uncapped nodes (`configured_kib_s == 0`), use [`Self::apply_scale_with_observed`] to
+    /// derive a temporary dynamic pacing ceiling while congestion backoff is active.
     pub fn apply_scale(&self, configured_kib_s: u64) -> u64 {
         if configured_kib_s == 0 || !self.enabled {
             return configured_kib_s;
         }
-        ((configured_kib_s as f64) * self.aimd_scale).round().max(1.0) as u64
+        ((configured_kib_s as f64) * self.aimd_scale)
+            .round()
+            .max(1.0) as u64
+    }
+
+    /// Applies LEDBAT AIMD scaling to `configured_kib_s`, or—when `configured_kib_s == 0`
+    /// (uncapped default) and `backoff_active` is true with `observed_upload_kib_s > 0.0`—derives
+    /// a temporary dynamic pacing ceiling `(observed_upload_kib_s * aimd_scale).max(LEDBAT_UNCAPPED_FLOOR_KIB_S)`
+    /// that releases cleanly back to `0` (unlimited) once `backoff_active` clears or LEDBAT is disabled.
+    pub fn apply_scale_with_observed(
+        &self,
+        configured_kib_s: u64,
+        observed_upload_kib_s: f64,
+    ) -> u64 {
+        if !self.enabled {
+            return configured_kib_s;
+        }
+        if configured_kib_s > 0 {
+            return ((configured_kib_s as f64) * self.aimd_scale)
+                .round()
+                .max(1.0) as u64;
+        }
+        if !self.backoff_active
+            || !observed_upload_kib_s.is_finite()
+            || observed_upload_kib_s <= 0.0
+        {
+            return 0;
+        }
+        ((observed_upload_kib_s * self.aimd_scale)
+            .round()
+            .max(LEDBAT_UNCAPPED_FLOOR_KIB_S as f64)) as u64
     }
 }
 
@@ -898,6 +1077,64 @@ pub fn evict_stale_peers(
     before.saturating_sub(peers.len())
 }
 
+#[derive(Debug, Default)]
+struct WanUploadRateTracker {
+    samples: VecDeque<(Instant, u64)>,
+    total_bytes: u64,
+}
+
+impl WanUploadRateTracker {
+    fn prune(&mut self, now: Instant) {
+        let window = Duration::from_secs(WAN_UPLOAD_RATE_WINDOW_SECS);
+        while let Some(&(ts, bytes)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > window {
+                self.samples.pop_front();
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, now: Instant, bytes: u64) {
+        self.prune(now);
+        if bytes == 0 {
+            return;
+        }
+        if let Some((last_ts, last_bytes)) = self.samples.back_mut() {
+            if now.saturating_duration_since(*last_ts).as_millis() < WAN_UPLOAD_RATE_COALESCE_MS {
+                *last_bytes = last_bytes.saturating_add(bytes);
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+                return;
+            }
+        }
+        self.samples.push_back((now, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+    }
+
+    fn observed_kib_s(&self, now: Instant) -> f64 {
+        let window = Duration::from_secs(WAN_UPLOAD_RATE_WINDOW_SECS);
+        let mut total_bytes: u64 = 0;
+        let mut oldest: Option<Instant> = None;
+        for &(ts, bytes) in &self.samples {
+            if now.saturating_duration_since(ts) <= window {
+                if oldest.is_none() {
+                    oldest = Some(ts);
+                }
+                total_bytes = total_bytes.saturating_add(bytes);
+            }
+        }
+        if total_bytes == 0 {
+            return 0.0;
+        }
+        let span_s = now
+            .saturating_duration_since(oldest.unwrap_or(now))
+            .as_secs_f64()
+            .clamp(1.0, WAN_UPLOAD_RATE_WINDOW_SECS as f64);
+        (total_bytes as f64 / 1024.0) / span_s
+    }
+}
+
 struct EngineInner {
     state_dir: Option<PathBuf>,
     config: MeshConfig,
@@ -906,6 +1143,10 @@ struct EngineInner {
     global_down_bucket: TokenBucket,
     peer_up_buckets: LruCache<String, TokenBucket>,
     peer_down_buckets: LruCache<String, TokenBucket>,
+    wan_upload_rate: WanUploadRateTracker,
+    /// Latched WAN upload rate (KiB/s) at congestion onset for uncapped (`0 KiB/s`) LEDBAT pacing,
+    /// preventing downward self-throttling spirals during AIMD recovery and clearing when backoff ends.
+    ledbat_uncapped_ref_upload_kib_s: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -936,6 +1177,8 @@ impl PolicyEngine {
                 global_down_bucket: TokenBucket::new(config.rate_limits.global_download_kib_s),
                 peer_up_buckets: LruCache::new(bucket_cache_cap()),
                 peer_down_buckets: LruCache::new(bucket_cache_cap()),
+                wan_upload_rate: WanUploadRateTracker::default(),
+                ledbat_uncapped_ref_upload_kib_s: None,
                 config,
                 runtime: MeshRuntimeState::default(),
             })),
@@ -998,6 +1241,8 @@ impl PolicyEngine {
                 global_down_bucket: TokenBucket::new(config.rate_limits.global_download_kib_s),
                 peer_up_buckets: LruCache::new(bucket_cache_cap()),
                 peer_down_buckets: LruCache::new(bucket_cache_cap()),
+                wan_upload_rate: WanUploadRateTracker::default(),
+                ledbat_uncapped_ref_upload_kib_s: None,
                 config,
                 runtime,
             })),
@@ -1201,6 +1446,14 @@ impl PolicyEngine {
 
         guard.global_up_bucket.set_rate_kib_s(next.global_upload_kib_s);
         guard.global_down_bucket.set_rate_kib_s(next.global_download_kib_s);
+        guard.runtime.ledbat.enabled = next.ledbat_enabled;
+        guard.runtime.ledbat.target_rtt_ms = next.target_rtt_ms;
+        guard.runtime.ledbat.backoff_factor = next.backoff_factor;
+        if !next.ledbat_enabled {
+            guard.runtime.ledbat.backoff_active = false;
+            guard.runtime.ledbat.aimd_scale = 1.0;
+            guard.ledbat_uncapped_ref_upload_kib_s = None;
+        }
         guard.config.rate_limits = next.clone();
         drop(guard);
         self.persist_locked()?;
@@ -1522,11 +1775,19 @@ impl PolicyEngine {
         roll_quota_windows(&mut guard.runtime.quota_usage, now_utc);
         self.metrics_db.roll_windows_if_needed(now_utc);
 
+        let now_instant = Instant::now();
         if let Some(rtt) = rtt_ms {
             let target = guard.config.rate_limits.target_rtt_ms;
             let bf = guard.config.rate_limits.backoff_factor;
             let enabled = guard.config.rate_limits.ledbat_enabled;
-            guard.runtime.ledbat.record_rtt(rtt, target, bf, enabled);
+            guard.runtime.ledbat.record_rtt_at(
+                rtt,
+                target,
+                bf,
+                enabled,
+                now_utc.timestamp(),
+            );
+            sync_uncapped_ledbat_ref_locked(&mut guard, now_instant);
         }
 
         let peer_addr_display = remote_addr_str
@@ -1636,6 +1897,8 @@ impl PolicyEngine {
             guard.runtime.wan_upload_bytes += bytes;
             guard.runtime.quota_usage.daily_upload_bytes += bytes;
             guard.runtime.quota_usage.monthly_upload_bytes += bytes;
+            guard.wan_upload_rate.record(now_instant, bytes);
+            sync_uncapped_ledbat_ref_locked(&mut guard, now_instant);
         } else {
             guard.runtime.wan_download_bytes += bytes;
             guard.runtime.quota_usage.daily_download_bytes += bytes;
@@ -1690,6 +1953,11 @@ impl PolicyEngine {
         effective_rates_locked(&guard, now_utc)
     }
 
+    pub fn observed_wan_upload_kib_s(&self) -> f64 {
+        let guard = self.inner.read();
+        guard.wan_upload_rate.observed_kib_s(Instant::now())
+    }
+
     pub fn is_leaderboard_active(&self) -> bool {
         self.inner.read().config.policy.is_leaderboard_active()
     }
@@ -1741,6 +2009,20 @@ impl PolicyEngine {
     }
 }
 
+fn sync_uncapped_ledbat_ref_locked(guard: &mut EngineInner, now: Instant) {
+    if !guard.runtime.ledbat.enabled || !guard.runtime.ledbat.backoff_active {
+        guard.ledbat_uncapped_ref_upload_kib_s = None;
+        return;
+    }
+    let observed = guard.wan_upload_rate.observed_kib_s(now);
+    if observed > 0.0 {
+        guard.ledbat_uncapped_ref_upload_kib_s = Some(match guard.ledbat_uncapped_ref_upload_kib_s {
+            Some(prev) => prev.max(observed),
+            None => observed,
+        });
+    }
+}
+
 fn effective_rates_locked(guard: &EngineInner, now_utc: DateTime<Utc>) -> (u64, u64, String) {
     let mut up = guard.config.rate_limits.global_upload_kib_s;
     let mut down = guard.config.rate_limits.global_download_kib_s;
@@ -1779,8 +2061,9 @@ fn effective_rates_locked(guard: &EngineInner, now_utc: DateTime<Utc>) -> (u64, 
             }
         }
     }
+    let observed_up = guard.ledbat_uncapped_ref_upload_kib_s.unwrap_or(0.0);
     (
-        guard.runtime.ledbat.apply_scale(up),
+        guard.runtime.ledbat.apply_scale_with_observed(up, observed_up),
         guard.runtime.ledbat.apply_scale(down),
         mode,
     )

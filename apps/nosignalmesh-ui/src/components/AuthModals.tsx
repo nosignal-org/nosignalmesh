@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { IconAlert, IconKey, IconLock } from "@/components/icons";
+import { withDesktopTokenHeaders } from "@/lib/desktopToken";
 
 interface LoginModalProps {
   open: boolean;
@@ -38,7 +39,7 @@ export function LoginModal({ open, onSuccess }: LoginModalProps) {
       const resp = await fetch("/api/mesh/auth/login", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: withDesktopTokenHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ username: username.trim(), password }),
       });
       const data = await resp.json().catch(() => ({}));
@@ -164,7 +165,7 @@ export function PasswordModal({
       const resp = await fetch("/api/mesh/auth/change-password", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: withDesktopTokenHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           current_password: currentPassword,
           new_password: newPassword,

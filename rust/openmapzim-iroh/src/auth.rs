@@ -623,6 +623,92 @@ pub fn is_public_read_only_cors_route(method: &Method, path: &str) -> bool {
             && path.len() > "/api/mesh/manifests/".len())
 }
 
+/// Custom header carrying the per-launch Desktop Tauri embed capability token.
+pub const DESKTOP_EMBED_TOKEN_HEADER: &str = "x-nosignal-desktop-token";
+
+/// Returns `true` iff `origin` is one of the built-in Tauri v2 WebView shell origins
+/// across macOS/Linux (`tauri://localhost`) and Windows (`http(s)://tauri.localhost`).
+pub fn is_tauri_shell_origin(origin: &str) -> bool {
+    let trimmed = origin.trim().trim_end_matches('/');
+    trimmed.eq_ignore_ascii_case("tauri://localhost")
+        || trimmed.eq_ignore_ascii_case("http://tauri.localhost")
+        || trimmed.eq_ignore_ascii_case("https://tauri.localhost")
+}
+
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_desktop_token_from_query(query: Option<&str>) -> Option<&str> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(val) = pair.strip_prefix("desktop_token=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Verifies the per-launch Desktop Tauri embed capability token strictly on loopback listeners.
+/// Accepts `X-NoSignal-Desktop-Token` on any route, or `?desktop_token=` strictly on `GET`
+/// document navigation to `/`, `/mesh`, or `/mesh/`.
+pub fn has_valid_desktop_embed_token(
+    state: &SidecarState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    uri_authority: Option<&str>,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    if !state.loopback_bound || has_proxy_forwarding_headers(headers) {
+        return false;
+    }
+    let Some(expected) = state.desktop_embed_token.as_deref() else {
+        return false;
+    };
+    if expected.len() < 32 {
+        return false;
+    }
+    if !peer_addr.is_some_and(|a| a.ip().is_loopback()) {
+        return false;
+    }
+    if check_loopback_host_header(headers, uri_authority).is_err() {
+        return false;
+    }
+    if let Some(hdr_tok) = headers
+        .get(DESKTOP_EMBED_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if constant_time_eq_str(hdr_tok, expected) {
+            return true;
+        }
+    }
+    if (*method == Method::GET || *method == Method::HEAD)
+        && matches!(path, "/" | "/mesh" | "/mesh/")
+    {
+        if let Some(q_tok) = extract_desktop_token_from_query(query) {
+            if constant_time_eq_str(q_tok, expected) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Validates a browser `Origin` header against loopback or same-host rules.
 /// Rejects `"null"` origins and arbitrary third-party sites.
 pub fn is_allowed_browser_origin(
@@ -810,6 +896,20 @@ pub async fn auth_middleware(
     // Runs BEFORE `localhost_trusted` so arbitrary websites cannot control a loopback node.
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(ToOwned::to_owned);
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let desktop_embed_ok = has_valid_desktop_embed_token(
+        &state,
+        req.headers(),
+        &method,
+        &path,
+        query.as_deref(),
+        uri_authority.as_deref(),
+        peer_addr,
+    );
     let is_public_read = is_public_read_only_cors_route(&method, &path);
     if !is_public_read {
         if let Some(sfs) = req
@@ -818,7 +918,7 @@ pub async fn auth_middleware(
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
         {
-            if sfs.eq_ignore_ascii_case("cross-site") {
+            if sfs.eq_ignore_ascii_case("cross-site") && !desktop_embed_ok {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({
@@ -839,7 +939,9 @@ pub async fn auth_middleware(
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
                 .or(uri_authority.as_deref());
-            if !is_allowed_browser_origin(origin, host_hdr, state.loopback_bound) {
+            let origin_allowed = is_allowed_browser_origin(origin, host_hdr, state.loopback_bound)
+                || (desktop_embed_ok && is_tauri_shell_origin(origin));
+            if !origin_allowed {
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({
@@ -877,10 +979,6 @@ pub async fn auth_middleware(
     }
 
     // Step 2: Determine trust mode (fail closed if ConnectInfo<SocketAddr> is missing or proxied).
-    let peer_addr = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0);
     let trust_mode = resolve_trust_mode(&state, req.headers(), uri_authority.as_deref(), peer_addr);
     if trust_mode == "auth_disabled" || trust_mode == "localhost_trusted" {
         return next.run(req).await;
@@ -2634,5 +2732,115 @@ mod tests {
             mgr.record_failure(&format!("10.0.{}.{}", (i / 256) % 256, i % 256));
         }
         assert!(mgr.failures.read().len() <= MAX_FAILURE_TRACKED_CLIENTS);
+    }
+
+    #[tokio::test]
+    async fn p0_desktop_embed_token_allows_tauri_iframe_and_blocks_evil_origins() {
+        let (mut st, _pw, _tmp) = spawn_test_sidecar(true).await;
+        st.loopback_bound = true;
+
+        // A. Standalone mode (desktop_embed_token = None): Sec-Fetch-Site: cross-site is 403
+        let app_standalone = build_sidecar_router(st.clone());
+        let mut req_standalone = HttpRequest::builder()
+            .method("GET")
+            .uri("/mesh/")
+            .header(header::HOST, "127.0.0.1:8094")
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-dest", "iframe")
+            .body(Body::empty())
+            .unwrap();
+        req_standalone
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 52001))));
+        let resp = app_standalone.oneshot(req_standalone).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // B. Embedded Desktop Tauri mode with 64-hex capability token
+        let tok = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string();
+        st.desktop_embed_token = Some(tok.clone());
+        let app = build_sidecar_router(st.clone());
+
+        // B1. Initial iframe GET /mesh/?desktop_token=<tok> with Sec-Fetch-Site: cross-site -> 200
+        //     and emits Tauri frame-ancestors CSP!
+        let mut req_mesh = HttpRequest::builder()
+            .method("GET")
+            .uri(format!("/mesh/?desktop_token={tok}"))
+            .header(header::HOST, "127.0.0.1:8094")
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-dest", "iframe")
+            .body(Body::empty())
+            .unwrap();
+        req_mesh
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 52002))));
+        let resp_mesh = app.clone().oneshot(req_mesh).await.unwrap();
+        assert_eq!(resp_mesh.status(), StatusCode::OK);
+        let csp = resp_mesh
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("tauri://localhost"));
+        assert!(csp.contains("http://tauri.localhost"));
+        assert!(csp.contains("https://tauri.localhost"));
+
+        // B2. Wrong or missing token on GET /mesh/ with Sec-Fetch-Site: cross-site -> 403
+        for uri in ["/mesh/", "/mesh/?desktop_token=0000000000000000000000000000000000000000000000000000000000000000"] {
+            let mut bad_mesh = HttpRequest::builder()
+                .method("GET")
+                .uri(uri)
+                .header(header::HOST, "127.0.0.1:8094")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap();
+            bad_mesh
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 52003))));
+            let r = app.clone().oneshot(bad_mesh).await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "uri={uri} must be blocked");
+        }
+
+        // B3. API requests from inside iframe (same-origin 127.0.0.1 + cross-site fetch metadata)
+        //     and from macOS/Linux/Windows Tauri origins with X-NoSignal-Desktop-Token -> 200
+        for origin in [
+            "http://127.0.0.1:8094",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ] {
+            let mut api_req = HttpRequest::builder()
+                .method("GET")
+                .uri("/api/mesh/summary")
+                .header(header::HOST, "127.0.0.1:8094")
+                .header(header::ORIGIN, origin)
+                .header("sec-fetch-site", "cross-site")
+                .header(DESKTOP_EMBED_TOKEN_HEADER, &tok)
+                .body(Body::empty())
+                .unwrap();
+            api_req
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 52004))));
+            let r = app.clone().oneshot(api_req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "origin={origin} with valid token should pass");
+        }
+
+        // B4. Mutating POST with valid token + Sec-Fetch-Site: cross-site succeeds, while evil Origin -> 403
+        let mut evil_origin = HttpRequest::builder()
+            .method("GET")
+            .uri("/api/mesh/summary")
+            .header(header::HOST, "127.0.0.1:8094")
+            .header(header::ORIGIN, "https://evil.example")
+            .header("sec-fetch-site", "cross-site")
+            .header(DESKTOP_EMBED_TOKEN_HEADER, &tok)
+            .body(Body::empty())
+            .unwrap();
+        evil_origin
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 52005))));
+        let r_evil = app.clone().oneshot(evil_origin).await.unwrap();
+        assert_eq!(r_evil.status(), StatusCode::FORBIDDEN);
+
+        st.mesh_router.shutdown().await.unwrap();
+        st.private_sync.shutdown().await.unwrap();
     }
 }
