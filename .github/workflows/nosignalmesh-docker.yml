@@ -1,0 +1,126 @@
+name: NoSignalMesh Docker Release (GHCR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published GitHub Release tag (e.g. v0.1.1)"
+        required: true
+        type: string
+      revision:
+        description: "Optional git revision SHA for OCI label & sha- tag"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish-docker:
+    name: Build & publish multi-arch Docker image (GHCR)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute Docker image metadata & tags
+        id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_REVISION: ${{ github.event.inputs.revision }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="$(printf '%s' "${REPO_OWNER:-nosignal-org}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE="ghcr.io/${OWNER_LOWER}/nosignalmesh-node"
+          CREATED="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          REV="${INPUT_REVISION:-${GITHUB_SHA}}"
+          SHORT_SHA="${REV:0:12}"
+          RAW_TAG="v${INPUT_VERSION#v}"
+          CLEAN_VER="${RAW_TAG#v}"
+
+          TAGS="${IMAGE}:${RAW_TAG},${IMAGE}:sha-${SHORT_SHA}"
+          if [[ "${CLEAN_VER}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            TAGS="${TAGS},${IMAGE}:v${BASH_REMATCH[1]}.${BASH_REMATCH[2]},${IMAGE}:latest"
+          fi
+
+          {
+            echo "image=${IMAGE}"
+            echo "raw_tag=${RAW_TAG}"
+            echo "version=${CLEAN_VER}"
+            echo "revision=${REV}"
+            echo "created=${CREATED}"
+            echo "tags=${TAGS}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Image: ${IMAGE} (tag=${RAW_TAG}, version=${CLEAN_VER}, tags=${TAGS})"
+
+      - name: Set up QEMU for multi-arch (arm64, armv7)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build & smoke-test linux/amd64 container locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.nosignalmesh
+          platforms: linux/amd64
+          load: true
+          tags: nosignalmesh-node:ci-smoke
+          build-args: |
+            BINARY_SOURCE=release
+            NOSIGNALMESH_REPO=${{ github.repository }}
+            NOSIGNALMESH_VERSION=${{ steps.meta.outputs.raw_tag }}
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+            IMAGE_REVISION=${{ steps.meta.outputs.revision }}
+            IMAGE_CREATED=${{ steps.meta.outputs.created }}
+
+      - name: Run container runtime & healthcheck smoke tests
+        run: |
+          set -euo pipefail
+          docker run --rm nosignalmesh-node:ci-smoke --version | grep -q "nosignalmesh-node"
+          docker run --rm nosignalmesh-node:ci-smoke --print-version-json | grep -q '"binary":"nosignalmesh-node"'
+          docker run --rm --entrypoint /usr/local/bin/openmapzim-iroh nosignalmesh-node:ci-smoke --version | grep -q "nosignalmesh-node"
+          UID_OUT="$(docker run --rm --entrypoint /bin/sh nosignalmesh-node:ci-smoke -c 'id -u')"
+          test "${UID_OUT}" = "10001"
+
+          CID="$(docker run -d --rm \
+            -e OPENMAPZIM_RELAY_MODE=disabled \
+            -e OPENMAPZIM_NETWORK_MODE=airgapped \
+            -e NOSIGNAL_NO_MDNS=true \
+            nosignalmesh-node:ci-smoke \
+            --no-open --no-mdns --relay-mode disabled --network-mode airgapped)"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker exec "${CID}" wget -qO- http://127.0.0.1:8094/api/mesh/health 2>/dev/null | grep -q '"node_connected":true'; then
+              echo "Container healthcheck passed"
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec "${CID}" wget -qO- http://127.0.0.1:8094/api/mesh/health | grep -q '"node_connected":true'
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build multi-arch OCI image (amd64, arm64, armv7) & push to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.nosignalmesh
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            BINARY_SOURCE=release
+            NOSIGNALMESH_REPO=${{ github.repository }}
+            NOSIGNALMESH_VERSION=${{ steps.meta.outputs.raw_tag }}
+            IMAGE_VERSION=${{ steps.meta.outputs.version }}
+            IMAGE_REVISION=${{ steps.meta.outputs.revision }}
+            IMAGE_CREATED=${{ steps.meta.outputs.created }}
