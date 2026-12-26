@@ -30,6 +30,39 @@ export function getDesktopEmbedToken(): string | null {
   return readAndScrubDesktopToken();
 }
 
+export function isEmbeddedInDesktopApp(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.parent !== window && Boolean(readAndScrubDesktopToken());
+}
+
+/**
+ * In Tauri v2 desktop shells (WKWebView / WebView2 / WebKitGTK), `<a target="_blank">` inside
+ * an embedded iframe can be silently dropped. When running inside the Desktop app iframe, notify
+ * the parent shell via `postMessage` so it routes viewer links to an in-app tab or opens native
+ * windows/docs cleanly. In a standalone browser, returns false so normal `target="_blank"` runs.
+ */
+export function openInDesktopOrBlank(
+  event: { preventDefault: () => void },
+  url: string,
+  title?: string
+): boolean {
+  if (!isEmbeddedInDesktopApp()) return false;
+  event.preventDefault();
+  try {
+    window.parent.postMessage(
+      {
+        type: "nosignal:open-url",
+        url,
+        title: title || "",
+      },
+      "*"
+    );
+  } catch {
+    // non-fatal
+  }
+  return true;
+}
+
 export function withDesktopTokenHeaders(
   headers?: HeadersInit
 ): Record<string, string> {

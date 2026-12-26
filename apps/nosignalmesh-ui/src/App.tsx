@@ -16,7 +16,7 @@ import {
 import { PreflightDriveBar } from "@/components/PreflightDriveBar";
 import { BrandMark, IconAlert, IconGlobe, IconMap, IconServer, IconShieldCheck } from "@/components/icons";
 import { estimateSidecarBytes, inferIsDuplicatePilot, isCoreViewerPack, PRESET_DEFINITIONS } from "@/lib/catalog";
-import { withDesktopTokenHeaders } from "@/lib/desktopToken";
+import { openInDesktopOrBlank, withDesktopTokenHeaders } from "@/lib/desktopToken";
 import { cn, formatBytes } from "@/lib/utils";
 import type {
   AuthStatus,
@@ -644,6 +644,7 @@ export function App() {
                 href={localViewerUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => openInDesktopOrBlank(e, localViewerUrl, "NoSignalMaps Offline Viewer")}
                 className="h-7 px-3 rounded-[6px] bg-primary text-primary-foreground text-[12px] font-semibold inline-flex items-center gap-1.5 no-underline hover:opacity-90 transition-opacity"
               >
                 <IconMap className="size-3.5" /> Open Offline Map
@@ -780,6 +781,13 @@ export function App() {
                   href={updateStatus.release_url}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={(e) =>
+                    openInDesktopOrBlank(
+                      e,
+                      updateStatus.release_url as string,
+                      "NoSignalMesh Release Notes"
+                    )
+                  }
                   className="h-8 px-3 rounded-[6px] border border-border text-[12px] font-medium inline-flex items-center no-underline text-foreground hover:bg-muted/40"
                 >
                   Release Notes
@@ -826,9 +834,11 @@ export function App() {
           <div className="flex items-center gap-2 shrink-0">
             {localViewerUrl ? (
               <a
+                id="btn-launcher-open-offline-map"
                 href={localViewerUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={(e) => openInDesktopOrBlank(e, localViewerUrl, "NoSignalMaps Offline Viewer")}
                 className="h-8 px-3.5 rounded-[6px] bg-primary text-primary-foreground text-[12.5px] font-semibold inline-flex items-center gap-1.5 no-underline hover:opacity-90 transition-opacity"
               >
                 <IconMap className="size-3.5" /> Open Offline Map

@@ -15,6 +15,7 @@ use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use iroh_blobs::{ticket::BlobTicket, BlobFormat, Hash};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -64,8 +65,8 @@ impl NodeIdentity {
             }
         }
 
-        let signing = SigningKey::generate(&mut OsRng);
-        let secret_bytes = signing.to_bytes();
+        let mut secret_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut secret_bytes);
         let secret_key = SecretKey::from_bytes(&secret_bytes);
         let endpoint_id = secret_key.public();
         let node_id = hex::encode(endpoint_id.as_bytes());

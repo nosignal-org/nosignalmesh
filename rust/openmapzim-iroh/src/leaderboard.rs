@@ -30,6 +30,7 @@ use chrono::Utc;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use parking_lot::RwLock;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
@@ -224,7 +225,9 @@ pub struct LeaderboardIdentity {
 impl LeaderboardIdentity {
     /// Generates an ephemeral in-memory identity (used in-memory when no `state_dir` is provided).
     pub fn in_memory() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        let signing_key = SigningKey::from_bytes(&secret);
         Self::from_signing_key(signing_key, Utc::now().to_rfc3339())
     }
 
@@ -275,7 +278,9 @@ impl LeaderboardIdentity {
         }
 
         loop {
-            let signing_key = SigningKey::generate(&mut OsRng);
+            let mut secret = [0u8; 32];
+            OsRng.fill_bytes(&mut secret);
+            let signing_key = SigningKey::from_bytes(&secret);
             let sec_hex = hex::encode(signing_key.to_bytes());
             let candidate = Self::from_signing_key(signing_key, Utc::now().to_rfc3339());
             if foreign_pubs.contains(&candidate.pubkey_hex) || foreign_secs.contains(&sec_hex) {

@@ -1555,9 +1555,20 @@ pub fn warmup_public_catalog_cache(state: &SidecarState) -> usize {
 pub const DESKTOP_UI_ZIM_CSP: &str =
     "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
 
+/// Embedded Desktop Tauri variant of `DESKTOP_UI_ZIM_CSP` (emitted ONLY when
+/// `state.desktop_embed_token.is_some()` so the Tauri desktop shell can embed `/ui/*` & `/content/*`
+/// iframes cleanly on macOS WKWebView, Windows WebView2, and Linux WebKitGTK).
+pub const DESKTOP_UI_ZIM_CSP_EMBED: &str =
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*";
+
 /// Restrictive air-gapped Content-Security-Policy applied to `/content/{archive_id}/*` & `/zim/{archive_id}/*`.
 pub const DESKTOP_CONTENT_ZIM_CSP: &str =
     "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
+
+/// Embedded Desktop Tauri variant of `DESKTOP_CONTENT_ZIM_CSP` (emitted ONLY when
+/// `state.desktop_embed_token.is_some()`).
+pub const DESKTOP_CONTENT_ZIM_CSP_EMBED: &str =
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob:; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*";
 
 /// Scoped Desktop online-starter CSP applied ONLY when running in online Desktop Tauri mode
 /// (`desktop_embed_token.is_some()` or explicit `NOSIGNAL_ALLOW_ONLINE_STARTER_MAP=1`, `InternetMesh`,
@@ -1565,6 +1576,32 @@ pub const DESKTOP_CONTENT_ZIM_CSP: &str =
 /// view OpenStreetMap / OpenFreeMap starter tiles. Standalone / air-gap mode never emits this CSP.
 pub const DESKTOP_ONLINE_STARTER_CSP: &str =
     "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'";
+
+/// Embedded Desktop Tauri variant of `DESKTOP_ONLINE_STARTER_CSP` (emitted ONLY when
+/// `state.desktop_embed_token.is_some()` and `allow_desktop_online_starter_csp(state)`).
+pub const DESKTOP_ONLINE_STARTER_CSP_EMBED: &str =
+    "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; worker-src 'self' blob:; child-src 'self' blob:; img-src 'self' data: blob: https://tiles.openfreemap.org https://tile.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://127.0.0.1:* http://localhost:*";
+
+pub fn desktop_zim_csp(state: &SidecarState, is_ui_mount: bool) -> &'static str {
+    let embedded = state.desktop_embed_token.is_some();
+    if allow_desktop_online_starter_csp(state) {
+        if embedded {
+            DESKTOP_ONLINE_STARTER_CSP_EMBED
+        } else {
+            DESKTOP_ONLINE_STARTER_CSP
+        }
+    } else if is_ui_mount {
+        if embedded {
+            DESKTOP_UI_ZIM_CSP_EMBED
+        } else {
+            DESKTOP_UI_ZIM_CSP
+        }
+    } else if embedded {
+        DESKTOP_CONTENT_ZIM_CSP_EMBED
+    } else {
+        DESKTOP_CONTENT_ZIM_CSP
+    }
+}
 
 pub fn allow_desktop_online_starter_csp(state: &SidecarState) -> bool {
     if state.offline_locked {
@@ -1718,7 +1755,7 @@ async fn serve_desktop_zim_entry(
     let registry = Arc::clone(&state.zim_registry);
     let aid = archive_id.to_string();
 
-    let allow_online_starter = allow_desktop_online_starter_csp(state);
+    let resolved_csp = desktop_zim_csp(state, is_ui_mount);
     let joined = tokio::task::spawn_blocking(move || {
         serve_zim_entry_sync(&registry, &aid, &clean_path, range_hdr.as_deref(), is_head, is_ui_mount)
     })
@@ -1726,10 +1763,10 @@ async fn serve_desktop_zim_entry(
 
     match joined {
         Ok(mut resp) => {
-            if allow_online_starter && resp.status().is_success() {
+            if resp.status().is_success() {
                 resp.headers_mut().insert(
                     header::CONTENT_SECURITY_POLICY,
-                    HeaderValue::from_static(DESKTOP_ONLINE_STARTER_CSP),
+                    HeaderValue::from_static(resolved_csp),
                 );
             }
             resp
@@ -10508,5 +10545,46 @@ mod tests {
             resolve_pack_idx_https_url(&pack_bad_url, &urls2).as_deref(),
             Some("https://packs.nosignalmaps.com/packs/apps/2026-12/nosignal_ui_drive.zim.idx")
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_zim_csp_allows_tauri_frame_ancestors_only_when_embed_token_is_set() {
+        let (_dir, mut state) = build_test_state().await;
+
+        // 1. Standalone mode (desktop_embed_token == None): strictly frame-ancestors 'self'
+        assert_eq!(desktop_zim_csp(&state, false), DESKTOP_CONTENT_ZIM_CSP);
+        assert_eq!(desktop_zim_csp(&state, true), DESKTOP_UI_ZIM_CSP);
+        assert!(desktop_zim_csp(&state, false).ends_with("frame-ancestors 'self'"));
+        assert!(!desktop_zim_csp(&state, false).contains("tauri://localhost"));
+
+        // 2. Desktop embedded mode with default air-gapped policy (relay disabled): Tauri frame-ancestors, zero OSM origins
+        state.desktop_embed_token = Some("a".repeat(64));
+        assert_eq!(desktop_zim_csp(&state, false), DESKTOP_CONTENT_ZIM_CSP_EMBED);
+        assert_eq!(desktop_zim_csp(&state, true), DESKTOP_UI_ZIM_CSP_EMBED);
+        assert!(desktop_zim_csp(&state, false).contains("tauri://localhost"));
+        assert!(!desktop_zim_csp(&state, false).contains("openstreetmap.org"));
+
+        // 3. Desktop embedded mode with InternetMesh + relay enabled: online-starter + Tauri frame-ancestors
+        let online_dir = TempDir::new().unwrap();
+        let mut online_cfg = PolicyConfig::default();
+        online_cfg.network_mode = crate::policy::NetworkMode::InternetMesh;
+        online_cfg.relay_mode = crate::policy::RelayModeConfig::Default;
+        state.policy = PolicyEngine::open(online_dir.path(), online_cfg).unwrap();
+        let online_csp = desktop_zim_csp(&state, false);
+        assert_eq!(online_csp, DESKTOP_ONLINE_STARTER_CSP_EMBED);
+        assert!(online_csp.contains("tauri://localhost"));
+        assert!(online_csp.contains("http://tauri.localhost"));
+        assert!(online_csp.contains("https://tauri.localhost"));
+        assert!(online_csp.contains("https://tile.openstreetmap.org"));
+
+        // 4. Desktop embedded mode when air-gapped (offline_locked = true): zero external tile origins,
+        // still permits Tauri shell frame-ancestors so offline maps render in the main app window.
+        state.offline_locked = true;
+        let airgap_content = desktop_zim_csp(&state, false);
+        let airgap_ui = desktop_zim_csp(&state, true);
+        assert_eq!(airgap_content, DESKTOP_CONTENT_ZIM_CSP_EMBED);
+        assert_eq!(airgap_ui, DESKTOP_UI_ZIM_CSP_EMBED);
+        assert!(!airgap_content.contains("openstreetmap.org"));
+        assert!(airgap_content.contains("tauri://localhost"));
     }
 }

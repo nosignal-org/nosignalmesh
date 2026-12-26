@@ -894,7 +894,7 @@ impl ZimArchive {
         let comp_len = comp_len_u64 as usize;
         let compressed = self.read_raw_range(data_start, comp_len)?;
         let mut cursor = io::Cursor::new(compressed.as_slice());
-        let mut decoder = ruzstd::StreamingDecoder::new(&mut cursor)
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&mut cursor)
             .map_err(|e| ZimError::Decompress(e.to_string()))?;
         let mut decompressed = Vec::new();
         io::Read::take(&mut decoder, MAX_ZSTD_DECOMPRESSED_CLUSTER_BYTES + 1)

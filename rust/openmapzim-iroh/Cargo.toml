@@ -1,6 +1,6 @@
 [package]
 name = "openmapzim-iroh"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["NoSignalMaps & NoSignalMesh Contributors"]
@@ -41,7 +41,7 @@ iroh-docs = "0.101"
 bao-tree = "0.17"
 blake3 = "1.8"
 uniffi = "0.33"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "fs", "macros", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,7 +49,7 @@ thiserror = "2"
 anyhow = "1"
 bytes = "1"
 flate2 = "1"
-ruzstd = "0.7"
+ruzstd = "0.9"
 base64 = "0.22"
 hex = "0.4"
 sha2 = "0.10"

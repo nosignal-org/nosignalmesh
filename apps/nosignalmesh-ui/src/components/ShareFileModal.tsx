@@ -3,6 +3,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { IconAlert, IconCheck, IconCopy, IconDownload, IconLink, IconShare } from "@/components/icons";
+import { openInDesktopOrBlank } from "@/lib/desktopToken";
 import { formatBytes } from "@/lib/utils";
 import type { InventoryArchive } from "@/types";
 
@@ -406,6 +407,7 @@ export function ShareFileModal({
                       href={dropUrl}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={(e) => openInDesktopOrBlank(e, dropUrl, "NoSignalDrop Mission Share")}
                       className="text-[11.5px] font-mono text-primary truncate flex-1 hover:underline"
                     >
                       {dropUrl}
