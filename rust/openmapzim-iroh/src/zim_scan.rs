@@ -240,11 +240,14 @@ pub fn infer_file_kind(filename: &str) -> &'static str {
 /// Classifies an archive filename into a canonical project/category using both
 /// `NoSignalMaps`/`NoSignalMesh` canonical names and legacy aliases.
 pub fn infer_project(filename: &str) -> &'static str {
-    let low = Path::new(filename)
+    let mut low = Path::new(filename)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(filename)
         .to_ascii_lowercase();
+    while let Some(rest) = low.strip_prefix("slice_") {
+        low = rest.to_string();
+    }
     if low.starts_with("nosignal_viewer")
         || low.starts_with("nosignal_ui_")
         || low.starts_with("openmapzim_viewer")
@@ -318,6 +321,29 @@ pub fn infer_project(filename: &str) -> &'static str {
         return infer_file_kind(&low);
     }
     "terrazim"
+}
+
+/// Returns `true` for broken legacy `< 4 KiB` 0-tile `slice_nosignal_{trails,pois}_*.zim`
+/// empty stub archives created before tile-pyramid slicing was restricted. Filtering these
+/// prevents stale 1 KB stubs from duplicating real full packs in the Layer Composer.
+pub fn is_broken_legacy_slice_stub(
+    filename: &str,
+    size_bytes: u64,
+    tile_count: Option<u64>,
+) -> bool {
+    if size_bytes >= 4096 {
+        return false;
+    }
+    if tile_count.unwrap_or(0) > 0 {
+        return false;
+    }
+    let low = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    low.ends_with(".zim")
+        && (low.starts_with("slice_nosignal_trails") || low.starts_with("slice_nosignal_pois"))
 }
 
 fn file_mtime_ns(meta: &fs::Metadata) -> u128 {
@@ -746,6 +772,9 @@ impl ZimScanCache {
             } else {
                 IdxHeaderMetadata::default()
             };
+            if is_zim && is_broken_legacy_slice_stub(&filename, size_bytes, idx_meta.tile_count) {
+                continue;
+            }
             self.header_bytes_read
                 .fetch_add(z_bytes_read + idx_meta.bytes_read, Ordering::Relaxed);
 
@@ -1104,5 +1133,41 @@ mod tests {
         assert_eq!(infer_project("nosignal_routing_us_ut_2026-12.zim"), "routing");
         assert_eq!(infer_project("nosignal_routing_us_highways_2026-12.zim"), "routing");
         assert_eq!(infer_project("nosignal_addresses_us_ut_2026-12.zim"), "addresses");
+        // Sliced archive prefixes (`slice_*`) must preserve exact underlying project
+        assert_eq!(infer_project("slice_nosignal_imagery_us_fl_z13_2026-12.zim"), "imagery");
+        assert_eq!(infer_project("slice_nosignal_trails_fed_us_fl_2026-12.zim"), "trails");
+        assert_eq!(infer_project("slice_nosignal_trails_osm_us_fl_2026-12.zim"), "trails");
+        assert_eq!(infer_project("slice_nosignal_pois_core_us_fl_2026-12.zim"), "pois");
+        assert_eq!(infer_project("slice_nosignal_pois_osm_us_fl_2026-12.zim"), "pois");
+        assert_eq!(infer_project("slice_nosignal_streets_us_fl_2026-12.zim"), "streetzim");
+        assert_eq!(infer_project("slice_terrazim_us_fl.zim"), "terrazim");
+        assert_eq!(infer_project("slice_nosignal_lands_us_fl_2026-12.zim"), "boundaries");
+        assert_eq!(infer_project("slice_nosignal_marine_us_fl_2026-12.zim"), "marinezim");
+
+        assert!(is_broken_legacy_slice_stub(
+            "slice_nosignal_trails_fed_us_fl_2026-12.zim",
+            1026,
+            Some(0)
+        ));
+        assert!(is_broken_legacy_slice_stub(
+            "slice_nosignal_pois_core_us_fl_2026-12.zim",
+            999,
+            None
+        ));
+        assert!(!is_broken_legacy_slice_stub(
+            "slice_nosignal_trails_fed_us_fl_2026-12.zim",
+            8192,
+            Some(0)
+        ));
+        assert!(!is_broken_legacy_slice_stub(
+            "nosignal_trails_fed_us_fl_2026-12.zim",
+            1026,
+            Some(0)
+        ));
+        assert!(!is_broken_legacy_slice_stub(
+            "slice_nosignal_imagery_us_fl_z13_2026-12.zim",
+            1026,
+            Some(0)
+        ));
     }
 }

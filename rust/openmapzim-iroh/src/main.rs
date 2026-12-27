@@ -10,7 +10,7 @@ use openmapzim_iroh::{
         BootstrapClient, BootstrapConfig, DEFAULT_BOOTSTRAP_DNS_PROD, DEFAULT_BOOTSTRAP_PUBKEYS,
     },
     leaderboard::{LeaderboardContext, LeaderboardIdentity, DEFAULT_RECEIPT_FLUSH_INTERVAL_S},
-    mdns_broadcaster::{MdnsBroadcastConfig, MdnsBroadcaster},
+    mdns_broadcaster::{MdnsBroadcastConfig, MdnsBroadcaster, MdnsLanPeerBrowser},
     metrics_db::DEFAULT_FLUSH_INTERVAL,
     policy::{NetworkMode, PolicyConfig, PolicyEngine, RelayModeConfig},
     private_sync::{PrivateSyncConfig, PrivateSyncNode},
@@ -1446,6 +1446,24 @@ async fn main() -> Result<()> {
         None
     };
 
+    let mdns_browser = if !no_mdns && network_mode != NetworkMode::Airgapped {
+        match MdnsLanPeerBrowser::start(
+            hex::encode(pub_id.endpoint_id.as_bytes()),
+            state.lan_mdns_peers.clone(),
+        ) {
+            Ok(browser) => {
+                tracing::info!("mDNS-SD LAN peer browser listening for _nosignalmesh._tcp.local.");
+                Some(browser)
+            }
+            Err(err) => {
+                tracing::warn!("mDNS-SD LAN peer browser failed to start (continuing): {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let bg_import_state = if downloads_dir.is_some() {
         Some(state.clone())
     } else {
@@ -1513,6 +1531,10 @@ async fn main() -> Result<()> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+
+    if let Some(browser) = mdns_browser {
+        browser.shutdown();
+    }
 
     if let Some(mdns) = mdns_broadcaster {
         mdns.shutdown();

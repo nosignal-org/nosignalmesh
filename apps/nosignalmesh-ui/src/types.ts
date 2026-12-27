@@ -1,5 +1,10 @@
 export type GuidedMode = "preset" | "regions" | "polygon_slice" | "data_hoarder";
 
+export type StoreIntent = "default" | "3d";
+export type StoreAreaMode = "pace" | "polygon" | "state";
+export type StoreEmbedMode = "page" | "drawer";
+export type DrawerPresetId = "hero-3d" | "lightweight-topo" | "custom";
+
 export type PresetId =
   | "world_basemap"
   | "single_state_starter"
@@ -23,6 +28,7 @@ export interface CatalogPack {
   region_group?: string;
   state_code?: string | null;
   bbox?: [number, number, number, number] | null;
+  bounds?: number[] | null;
   is_duplicate_pilot?: boolean;
   superseded_by?: string | null;
   sliceable?: boolean;
@@ -191,6 +197,10 @@ export interface SyncJob {
   error_code?: string | null;
   error_message?: string | null;
   peer_contributions?: Record<string, number>;
+  path_kinds?: string[];
+  verified?: boolean;
+  started_at?: string;
+  updated_at?: string;
 }
 
 export interface ItemMetadataV1 {

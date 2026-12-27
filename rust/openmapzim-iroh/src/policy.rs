@@ -770,8 +770,8 @@ pub fn is_lan_exempt(policy: &PolicyConfig, peer_ip: Option<IpAddr>, transport: 
         return false;
     }
     match peer_ip {
-        Some(ip) => is_lan_or_local_ip(ip) && (transport == "lan_mdns" || is_lan_or_local_ip(ip)),
-        None => false,
+        Some(ip) => is_lan_or_local_ip(ip),
+        None => transport == "lan_mdns",
     }
 }
 
@@ -1893,14 +1893,24 @@ impl PolicyEngine {
             }
         }
 
+        let is_lan_traffic =
+            transport == "lan_mdns" || peer_ip.map(is_lan_or_local_ip).unwrap_or(false);
         if upload {
-            guard.runtime.wan_upload_bytes += bytes;
+            if is_lan_traffic {
+                guard.runtime.lan_upload_bytes += bytes;
+            } else {
+                guard.runtime.wan_upload_bytes += bytes;
+            }
             guard.runtime.quota_usage.daily_upload_bytes += bytes;
             guard.runtime.quota_usage.monthly_upload_bytes += bytes;
             guard.wan_upload_rate.record(now_instant, bytes);
             sync_uncapped_ledbat_ref_locked(&mut guard, now_instant);
         } else {
-            guard.runtime.wan_download_bytes += bytes;
+            if is_lan_traffic {
+                guard.runtime.lan_download_bytes += bytes;
+            } else {
+                guard.runtime.wan_download_bytes += bytes;
+            }
             guard.runtime.quota_usage.daily_download_bytes += bytes;
             guard.runtime.quota_usage.monthly_download_bytes += bytes;
         }
@@ -1938,7 +1948,7 @@ impl PolicyEngine {
         }
 
         drop(guard);
-        self.metrics_db.record_transfer(false, upload, bytes);
+        self.metrics_db.record_transfer(is_lan_traffic, upload, bytes);
         if upload {
             self.metrics_db.inc_chunks_served(1);
         } else {
@@ -2547,5 +2557,32 @@ mod tests {
         let mut relay_disabled = cfg.clone();
         relay_disabled.relay_mode = RelayModeConfig::Disabled;
         assert!(!relay_disabled.is_leaderboard_active());
+    }
+
+    #[test]
+    fn lan_download_bytes_credited_for_private_ip_even_when_lan_exempt_disabled() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = PolicyConfig::default();
+        cfg.network_mode = NetworkMode::InternetMesh;
+        cfg.lan_mdns_exempt = false;
+        let engine = PolicyEngine::open(dir.path(), cfg).unwrap();
+
+        let lan_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let exempt = engine
+            .check_and_record_transfer_with_addr(
+                "lan-peer-1",
+                Some(lan_ip),
+                Some("192.168.1.50:8093"),
+                "lan_mdns",
+                false,
+                262_144,
+                Some(2.0),
+            )
+            .unwrap();
+        assert!(!exempt);
+        let rt = engine.runtime_state();
+        assert_eq!(rt.lan_download_bytes, 262_144);
+        assert_eq!(rt.wan_download_bytes, 0);
+        assert_eq!(engine.metrics_db().snapshot().lan_download_bytes, 262_144);
     }
 }

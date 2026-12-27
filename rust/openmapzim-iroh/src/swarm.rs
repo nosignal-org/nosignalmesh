@@ -2021,7 +2021,29 @@ pub async fn download_hybrid_swarm_blob_with_progress(
             );
         }
 
-        if ws_active && ws_set.len() < ws_max_streams {
+        // Give healthy LAN mDNS / private-LAN peers priority over R2 WebSeed so local LAN
+        // transfers carry the download first without wasting WAN egress, falling back seamlessly
+        // to WebSeed if LAN peers fail or stall.
+        let has_private_lan_peer = path_kinds_set.contains("lan_mdns")
+            || coord.peers.values().any(|ps| {
+                ps.addr.addrs.iter().any(|a| match a {
+                    iroh::TransportAddr::Ip(sock) => {
+                        let ip = sock.ip();
+                        !ip.is_loopback() && crate::policy::is_lan_or_local_ip(ip)
+                    }
+                    _ => false,
+                })
+            });
+        let p2p_hb_ms = last_p2p_progress_ms.load(Ordering::Relaxed);
+        let elapsed_ms = t_start.elapsed().as_millis() as u64;
+        let p2p_recent_ok =
+            p2p_hb_ms > 0 && elapsed_ms.saturating_sub(p2p_hb_ms) <= 1500;
+        let defer_webseed_for_lan = has_private_lan_peer
+            && consecutive_failures == 0
+            && !p2p_set.is_empty()
+            && (elapsed_ms < 1200 || p2p_recent_ok);
+
+        if ws_active && !defer_webseed_for_lan && ws_set.len() < ws_max_streams {
             if let (Some(ref client), Some(ref data_url)) = (&http_client, &ws_data_url) {
                 while ws_set.len() < ws_max_streams {
                     let Some((start_p, end_p)) = claim_contiguous_piece_run(

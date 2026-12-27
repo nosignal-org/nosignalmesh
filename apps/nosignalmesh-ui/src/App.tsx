@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { LoginModal, PasswordModal } from "@/components/AuthModals";
 import { GuidedDownloads } from "@/components/GuidedDownloads";
+import { LayerStoreWizard } from "@/components/LayerStoreWizard";
 import { ShareFileModal } from "@/components/ShareFileModal";
 import {
   BootstrapStatusCard,
@@ -17,6 +18,13 @@ import { PreflightDriveBar } from "@/components/PreflightDriveBar";
 import { BrandMark, IconAlert, IconGlobe, IconMap, IconServer, IconShieldCheck } from "@/components/icons";
 import { estimateSidecarBytes, inferIsDuplicatePilot, isCoreViewerPack, PRESET_DEFINITIONS } from "@/lib/catalog";
 import { openInDesktopOrBlank, withDesktopTokenHeaders } from "@/lib/desktopToken";
+import {
+  normalizeAreaUpdatedPayload,
+  normalizeStoreIntentPayload,
+  parseStoreLaunchState,
+  type AreaUpdatedPayload,
+  type StoreIntentPayload,
+} from "@/lib/layerStore";
 import { cn, formatBytes } from "@/lib/utils";
 import type {
   AuthStatus,
@@ -83,6 +91,58 @@ export function App() {
   const [pollState, setPollState] = useState<"ok" | "paused" | "err">("ok");
   const [lastUpdated, setLastUpdated] = useState("—");
   const [copiedId, setCopiedId] = useState(false);
+
+  const initialStore = useMemo(
+    () =>
+      parseStoreLaunchState(
+        typeof window !== "undefined" ? window.location.search : ""
+      ),
+    []
+  );
+  const [activeView, setActiveView] = useState<"console" | "store">(initialStore.view);
+  const [embedMode, setEmbedMode] = useState<"page" | "drawer">(initialStore.embed);
+  const [storePayload, setStorePayload] = useState<StoreIntentPayload>(() => ({
+    intent: initialStore.intent,
+    embed: initialStore.embed,
+    preset: initialStore.preset,
+    step: initialStore.step,
+    areaMode: initialStore.areaMode,
+    bbox: initialStore.bbox,
+    innerBbox: initialStore.innerBbox,
+    outerBbox: initialStore.outerBbox,
+    center: initialStore.center,
+    radiusMiles: initialStore.radiusMiles,
+    innerRadiusMiles: initialStore.innerRadiusMiles,
+    outerRadiusMiles: initialStore.outerRadiusMiles,
+    outerEnabled: initialStore.outerEnabled,
+    zoom: initialStore.zoom,
+    polygon: initialStore.polygon,
+  }));
+  const [intentSignalSeq, setIntentSignalSeq] = useState(0);
+  const [areaUpdatePayload, setAreaUpdatePayload] = useState<AreaUpdatedPayload | null>(null);
+  const [areaUpdateSeq, setAreaUpdateSeq] = useState(0);
+
+  // Listen for live parent Tauri shell store-intent & area-updated messages (zero iframe reload required)
+  useEffect(() => {
+    function handleStoreMessage(event: MessageEvent) {
+      const areaUpdate = normalizeAreaUpdatedPayload(event.data);
+      if (areaUpdate) {
+        setAreaUpdatePayload(areaUpdate);
+        setAreaUpdateSeq((n) => n + 1);
+        return;
+      }
+      const normalized = normalizeStoreIntentPayload(event.data);
+      if (!normalized) return;
+      if (normalized.embed) {
+        setEmbedMode(normalized.embed);
+      }
+      setStorePayload(normalized);
+      setActiveView("store");
+      setIntentSignalSeq((n) => n + 1);
+    }
+    window.addEventListener("message", handleStoreMessage);
+    return () => window.removeEventListener("message", handleStoreMessage);
+  }, []);
 
   // Guided Downloads state
   const [mode, setMode] = useState<GuidedMode>("preset");
@@ -622,6 +682,134 @@ export function App() {
     (mode === "regions" && selectedPacks.size === 0) ||
     (mode === "data_hoarder" && !hoarderConfirmed);
 
+  if (activeView === "store") {
+    const isDrawer = embedMode === "drawer";
+    return (
+      <div
+        data-embed={embedMode}
+        className={cn(
+          "min-h-screen flex flex-col bg-background text-foreground",
+          isDrawer ? "overflow-x-hidden" : ""
+        )}
+      >
+        {!isDrawer ? (
+          <header className="sticky top-0 z-30 bg-[#141a17] border-b border-border">
+            <div className="max-w-[1400px] mx-auto px-5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5">
+                <BrandMark className="size-7 text-primary shrink-0" />
+                <div className="leading-tight">
+                  <h1 className="m-0 text-[15.5px] font-semibold tracking-[-0.02em] text-foreground">
+                    NoSignalMaps Layer Store
+                  </h1>
+                  <span className="text-[11.5px] text-muted-foreground">
+                    Pick your area &amp; download verified offline map layers
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {localViewerUrl ? (
+                  <a
+                    href={localViewerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={(e) => openInDesktopOrBlank(e, localViewerUrl, "NoSignalMaps Offline Viewer")}
+                    className="h-7 px-3 rounded-[6px] bg-primary text-primary-foreground text-[12px] font-semibold inline-flex items-center gap-1.5 no-underline hover:opacity-90 transition-opacity"
+                  >
+                    <IconMap className="size-3.5" /> Open Map Viewer
+                  </a>
+                ) : null}
+                <Button
+                  size="xs"
+                  variant="outline"
+                  data-testid="btn-switch-to-console"
+                  onClick={() => setActiveView("console")}
+                >
+                  Mesh Console
+                </Button>
+              </div>
+            </div>
+          </header>
+        ) : null}
+
+        <main
+          className={cn(
+            "flex-1 w-full flex flex-col",
+            isDrawer ? "px-3 py-3 gap-2.5" : "max-w-[1400px] mx-auto px-5 py-4 gap-4"
+          )}
+        >
+          {banner ? (
+            <Alert variant={banner.tone === "err" ? "destructive" : banner.tone === "ok" ? "success" : "warning"}>
+              <IconAlert />
+              <AlertDescription>{banner.text}</AlertDescription>
+            </Alert>
+          ) : null}
+
+          <LayerStoreWizard
+            embedMode={embedMode}
+            storePayload={storePayload}
+            intentSignalSeq={intentSignalSeq}
+            areaUpdatePayload={areaUpdatePayload}
+            areaUpdateSeq={areaUpdateSeq}
+            catalogPacks={catalogPacks}
+            seededFilenames={seededFilenames}
+            summary={summary}
+            jobs={jobs}
+            onJobsUpdate={setJobs}
+            localViewerUrl={localViewerUrl}
+            storageCapGb={storageCapGb}
+            storageUnlimited={storageUnlimited}
+            apiFetch={apiFetch}
+            onRefreshBootstrap={refreshBootstrap}
+            refreshingBootstrap={refreshingBs}
+            onRefreshLive={() => {
+              pollLive();
+            }}
+            onCatalogSync={() => {
+              pollLive();
+              loadBootstrap();
+            }}
+            onOpenConsole={isDrawer ? undefined : () => setActiveView("console")}
+          />
+        </main>
+
+        <LoginModal
+          open={loginOpen}
+          onSuccess={async (pw, mustChange) => {
+            setLoginOpen(false);
+            setLastLoginPw(pw);
+            setAuth((prev) => ({
+              ...prev,
+              authenticated: true,
+              must_change_password: mustChange,
+            }));
+            if (mustChange) {
+              setPwForced(true);
+              setPwOpen(true);
+            } else {
+              setLastLoginPw("");
+              await Promise.all([loadBootstrap(), pollLive(), loadQr()]);
+            }
+          }}
+        />
+
+        <PasswordModal
+          open={pwOpen}
+          forced={pwForced}
+          prefillCurrent={lastLoginPw}
+          onClose={() => setPwOpen(false)}
+          onSuccess={async () => {
+            setPwOpen(false);
+            setPwForced(false);
+            setLastLoginPw("");
+            setAuth((prev) => ({ ...prev, must_change_password: false }));
+            await Promise.all([loadBootstrap(), pollLive(), loadQr()]);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-background text-foreground">
       {/* Top Header Bar */}
@@ -638,6 +826,20 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              id="btn-open-guided-store"
+              data-testid="btn-open-guided-store"
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setStorePayload((prev) => ({ ...prev, intent: "default", step: 1 }));
+                setIntentSignalSeq((n) => n + 1);
+                setActiveView("store");
+              }}
+            >
+              <IconMap className="size-3.5" /> Guided Layer Store
+            </Button>
+
             {localViewerUrl ? (
               <a
                 id="btn-open-offline-map"

@@ -1,11 +1,16 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceEvent, ServiceInfo};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 pub const MDNS_SERVICE_NOSIGNALMESH: &str = "_nosignalmesh._tcp.local.";
@@ -164,6 +169,139 @@ fn truncate_label(raw: &str, max_len: usize) -> String {
         "nosignalmesh".to_string()
     } else {
         s
+    }
+}
+
+/// A LAN `nosignalmesh-node` peer discovered via mDNS-SD (`_nosignalmesh._tcp.local.`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredLanPeer {
+    pub node_id: String,
+    pub site: String,
+    pub ip: IpAddr,
+    pub http_port: u16,
+    pub quic_port: u16,
+    pub last_seen_unix: u64,
+}
+
+impl DiscoveredLanPeer {
+    pub fn http_base_url(&self) -> String {
+        match self.ip {
+            IpAddr::V4(v4) => format!("http://{v4}:{}", self.http_port),
+            IpAddr::V6(v6) => format!("http://[{v6}]:{}", self.http_port),
+        }
+    }
+}
+
+/// Passive LAN mDNS-SD browser that discovers `_nosignalmesh._tcp.local.` peers on the local
+/// segment (even when the local Desktop node itself binds loopback and does not advertise).
+pub struct MdnsLanPeerBrowser {
+    daemon: ServiceDaemon,
+    stop: Arc<AtomicBool>,
+}
+
+impl MdnsLanPeerBrowser {
+    pub fn start(
+        self_node_id: String,
+        peers_store: Arc<RwLock<HashMap<String, DiscoveredLanPeer>>>,
+    ) -> Result<Self> {
+        let daemon = ServiceDaemon::new().context("starting pure-Rust mDNS-SD browser daemon")?;
+        let _ = daemon.disable_interface(IfKind::LoopbackV4);
+        let _ = daemon.disable_interface(IfKind::LoopbackV6);
+        let _ = daemon.disable_interface(IfKind::Predicate(IfPredicate::new(|intf| {
+            is_excluded_virtual_iface(&intf.name)
+        })));
+        let receiver = daemon
+            .browse(MDNS_SERVICE_NOSIGNALMESH)
+            .context("browsing _nosignalmesh._tcp.local.")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let self_id_lc = self_node_id.trim().to_ascii_lowercase();
+
+        std::thread::Builder::new()
+            .name("mdns-lan-browser".to_string())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match receiver.recv_timeout(Duration::from_millis(500)) {
+                        Ok(ServiceEvent::ServiceResolved(info)) => {
+                            let node_id = info
+                                .get_property_val_str("node_id")
+                                .unwrap_or_default()
+                                .trim()
+                                .to_ascii_lowercase();
+                            if !self_id_lc.is_empty() && node_id == self_id_lc {
+                                continue;
+                            }
+                            let preferred_ip = info
+                                .get_addresses_v4()
+                                .into_iter()
+                                .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                                .map(IpAddr::V4)
+                                .or_else(|| {
+                                    info.get_addresses()
+                                        .iter()
+                                        .map(|s| s.to_ip_addr())
+                                        .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+                                });
+                            let Some(ip) = preferred_ip else {
+                                continue;
+                            };
+                            let http_port = info.get_port();
+                            if http_port == 0 {
+                                continue;
+                            }
+                            let quic_port = info
+                                .get_property_val_str("quic_port")
+                                .and_then(|s| s.parse::<u16>().ok())
+                                .unwrap_or(0);
+                            let site = info
+                                .get_property_val_str("site")
+                                .unwrap_or_else(|| info.get_fullname())
+                                .to_string();
+                            let key = if node_id.is_empty() {
+                                info.get_fullname().to_string()
+                            } else {
+                                node_id.clone()
+                            };
+                            let now_unix = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            peers_store.write().insert(
+                                key,
+                                DiscoveredLanPeer {
+                                    node_id,
+                                    site,
+                                    ip,
+                                    http_port,
+                                    quic_port,
+                                    last_seen_unix: now_unix,
+                                },
+                            );
+                        }
+                        Ok(ServiceEvent::ServiceRemoved(_ty, fullname)) => {
+                            let mut guard = peers_store.write();
+                            guard.retain(|k, v| k != &fullname && v.site != fullname);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            if e.to_string().to_ascii_lowercase().contains("disconnected") {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("spawning mDNS LAN peer browser thread")?;
+
+        Ok(Self { daemon, stop })
+    }
+
+    pub fn shutdown(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.daemon.stop_browse(MDNS_SERVICE_NOSIGNALMESH);
+        if let Ok(rx) = self.daemon.shutdown() {
+            let _ = rx.recv_timeout(Duration::from_millis(500));
+        }
     }
 }
 

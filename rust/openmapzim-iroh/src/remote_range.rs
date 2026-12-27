@@ -1189,6 +1189,160 @@ impl S3RangeReader {
     }
 }
 
+/// Strictly scoped HTTP `206 Range` reader for a verified LAN mDNS peer serving
+/// `/downloads/<safe_filename>` (zero redirects, strictly RFC1918/ULA/loopback non-metadata IPs).
+#[derive(Clone)]
+pub struct LanPeerRangeReader {
+    client: reqwest::Client,
+    target_url: Url,
+    peer_ip: IpAddr,
+    peer_label: String,
+}
+
+impl LanPeerRangeReader {
+    pub fn new(peer_ip: IpAddr, http_port: u16, filename: &str, peer_label: String) -> Result<Self> {
+        if !crate::policy::is_lan_or_local_ip(peer_ip) || is_cloud_metadata_ip(peer_ip) {
+            return Err(RemoteRangeError::InvalidConfig(format!(
+                "LAN peer IP {peer_ip} is not a permitted private/local LAN address"
+            ))
+            .into());
+        }
+        if http_port == 0 {
+            return Err(RemoteRangeError::InvalidConfig("LAN peer http_port must be > 0".into()).into());
+        }
+        let clean = filename.trim();
+        if clean.is_empty()
+            || clean.contains('/')
+            || clean.contains('\\')
+            || clean.contains("..")
+            || clean.contains('?')
+            || clean.contains('#')
+        {
+            return Err(RemoteRangeError::InvalidConfig(format!(
+                "unsafe LAN download filename '{filename}'"
+            ))
+            .into());
+        }
+        let raw = match peer_ip {
+            IpAddr::V4(v4) => format!("http://{v4}:{http_port}/downloads/{clean}"),
+            IpAddr::V6(v6) => format!("http://[{v6}]:{http_port}/downloads/{clean}"),
+        };
+        let target_url = Url::parse(&raw)
+            .map_err(|e| RemoteRangeError::InvalidConfig(format!("invalid LAN peer URL: {e}")))?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(1200))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("building LAN peer HTTP client")?;
+        Ok(Self {
+            client,
+            target_url,
+            peer_ip,
+            peer_label,
+        })
+    }
+
+    pub fn peer_ip(&self) -> IpAddr {
+        self.peer_ip
+    }
+
+    pub fn peer_label(&self) -> &str {
+        &self.peer_label
+    }
+}
+
+fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets() == [169, 254, 169, 254],
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.octets() == [169, 254, 169, 254])
+            .unwrap_or(false),
+    }
+}
+
+impl RemoteRangeReader for LanPeerRangeReader {
+    fn provider_kind(&self) -> RemoteProviderKind {
+        RemoteProviderKind::S3Compatible
+    }
+
+    fn head_size<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'a>> {
+        Box::pin(async move {
+            let resp = self
+                .client
+                .head(self.target_url.clone())
+                .send()
+                .await
+                .context("LAN HEAD failed")?;
+            if resp.status().is_redirection() {
+                return Err(RemoteRangeError::InvalidConfig(
+                    "LAN peer redirect rejected".into(),
+                )
+                .into());
+            }
+            if !resp.status().is_success() {
+                return Err(RemoteRangeError::HttpStatus {
+                    status: resp.status().as_u16(),
+                    code: "LAN_HEAD_FAILED".into(),
+                    message: format!("LAN HEAD returned {}", resp.status()),
+                }
+                .into());
+            }
+            if let Some(len) = resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                return Ok(len);
+            }
+            Err(RemoteRangeError::InvalidContentRange(
+                "LAN peer HEAD response missing Content-Length".into(),
+            )
+            .into())
+        })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        offset: u64,
+        length: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move {
+            if length == 0 {
+                return Ok(Vec::new());
+            }
+            let end_incl = offset
+                .checked_add(length - 1)
+                .ok_or_else(|| RemoteRangeError::InvalidConfig("range overflow".into()))?;
+            let resp = self
+                .client
+                .get(self.target_url.clone())
+                .header(reqwest::header::RANGE, format!("bytes={offset}-{end_incl}"))
+                .send()
+                .await
+                .context("LAN Range GET failed")?;
+            if resp.status() == StatusCode::OK {
+                return Err(RemoteRangeError::FullFileReturnedInsteadOfPartial.into());
+            }
+            if resp.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(RemoteRangeError::HttpStatus {
+                    status: resp.status().as_u16(),
+                    code: "LAN_RANGE_FAILED".into(),
+                    message: format!(
+                        "LAN peer returned HTTP {} instead of 206 Partial Content",
+                        resp.status().as_u16()
+                    ),
+                }
+                .into());
+            }
+            let bytes = resp.bytes().await.context("LAN Range body read failed")?;
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
 impl RemoteRangeReader for S3RangeReader {
     fn provider_kind(&self) -> RemoteProviderKind {
         RemoteProviderKind::S3Compatible
@@ -1767,14 +1921,56 @@ pub async fn fetch_remote_zim_idx(reader: &dyn RemoteRangeReader) -> Result<ZimS
 pub struct RemoteSlicePullStats {
     pub remote_zim_size_bytes: u64,
     pub tiles_pulled: usize,
+    #[serde(default)]
+    pub reused_local_tiles: usize,
     pub span_count: usize,
     pub raw_tile_bytes: u64,
     pub coalesced_transfer_bytes: u64,
     pub transfer_efficiency: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SlicePullProgress {
+    pub bytes_downloaded: u64,
+    pub total_bytes: u64,
+    pub tiles_pulled: usize,
+    pub reused_local_tiles: usize,
+    pub spans_done: usize,
+    pub spans_total: usize,
+}
+
+fn normalize_tile_dedup_key(raw_key: &str) -> String {
+    let mut s = raw_key.trim_start_matches('/').to_string();
+    if let Some(rest) = s.strip_prefix("tiles/") {
+        s = rest.to_string();
+    }
+    for ext in [".webp", ".png", ".jpg", ".jpeg", ".pbf", ".mvt"] {
+        if let Some(stem) = s.strip_suffix(ext) {
+            s = stem.to_string();
+            break;
+        }
+    }
+    s
+}
+
+fn union_bounds(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some([
+            x[0].min(y[0]),
+            x[1].min(y[1]),
+            x[2].max(y[2]),
+            x[3].max(y[3]),
+        ]),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 /// Executes coalesced `HTTP 206` reads for `slices`, validates bounds and optional BLAKE3/SHA-256
 /// expectations, and writes a self-contained openZIM 6.2/6.3 `.zim` archive via [`write_minimal_zim`].
+/// When `out_path` already exists as a valid `.zim`, performs an **additive delta-merge** (skipping
+/// already-cached local tiles and atomically writing the merged union via temp file + rename).
 pub async fn pull_remote_slices_to_zim(
     reader: &dyn RemoteRangeReader,
     slices: &[TileSliceRef],
@@ -1784,15 +1980,128 @@ pub async fn pull_remote_slices_to_zim(
     metadata: &MinimalZimMetadata,
     expected_tile_blake3: Option<&HashMap<String, String>>,
 ) -> Result<(u64, RemoteSlicePullStats)> {
-    let remote_total_size = reader.head_size().await?;
-    validate_slice_bounds(slices, remote_total_size)?;
+    pull_remote_slices_to_zim_with_progress(
+        reader,
+        slices,
+        max_gap_bytes,
+        max_span_bytes,
+        out_path,
+        metadata,
+        expected_tile_blake3,
+        None,
+    )
+    .await
+}
 
-    let spans = coalesce_tile_spans(slices, max_gap_bytes, max_span_bytes);
-    let mut tiles: Vec<(String, Vec<u8>)> = Vec::with_capacity(slices.len());
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_remote_slices_to_zim_with_progress(
+    reader: &dyn RemoteRangeReader,
+    slices: &[TileSliceRef],
+    max_gap_bytes: u64,
+    max_span_bytes: usize,
+    out_path: &Path,
+    metadata: &MinimalZimMetadata,
+    expected_tile_blake3: Option<&HashMap<String, String>>,
+    on_progress: Option<Arc<dyn Fn(SlicePullProgress) + Send + Sync>>,
+) -> Result<(u64, RemoteSlicePullStats)> {
+    if slices.is_empty() {
+        bail!(
+            "empty slice: 0 matching tiles found in remote .zim.idx for requested area (refusing to write empty stub .zim; download full pack instead)"
+        );
+    }
+
+    // Additive delta-merge: if `out_path` already exists and is a valid readable OpenZIM archive,
+    // load its existing local tiles so overlapping PACE slices only fetch missing delta spans.
+    let mut existing_tiles: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut existing_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut existing_bounds: Option<[f64; 4]> = None;
+    if out_path.is_file() {
+        if let Ok(existing_arch) = crate::zim_reader::ZimArchive::open(out_path) {
+            if let Ok((cfg_bytes, _)) = existing_arch.get_content("map-config.json") {
+                if let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes) {
+                    if let Some(arr) = cfg_val.get("bounds").and_then(|v| v.as_array()) {
+                        if arr.len() == 4 {
+                            if let (Some(w), Some(s), Some(e), Some(n)) = (
+                                arr[0].as_f64(),
+                                arr[1].as_f64(),
+                                arr[2].as_f64(),
+                                arr[3].as_f64(),
+                            ) {
+                                existing_bounds = Some([w, s, e, n]);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(loaded) = existing_arch.iter_content_tiles() {
+                for (path, bytes) in loaded {
+                    existing_keys.insert(normalize_tile_dedup_key(&path));
+                    existing_tiles.push((path, bytes));
+                }
+            }
+        }
+    }
+
+    let mut missing_slices: Vec<TileSliceRef> = Vec::with_capacity(slices.len());
+    let mut reused_local_tiles = 0usize;
+    for s in slices {
+        let key = format!("{}/{}/{}/{}", s.tier, s.z, s.x, s.y);
+        if existing_keys.contains(&normalize_tile_dedup_key(&key)) {
+            reused_local_tiles += 1;
+        } else {
+            missing_slices.push(s.clone());
+        }
+    }
+
+    // Short-circuit if 100% of requested tiles are already present locally!
+    if missing_slices.is_empty() && !existing_tiles.is_empty() {
+        let existing_len = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(ref cb) = on_progress {
+            cb(SlicePullProgress {
+                bytes_downloaded: 0,
+                total_bytes: 0,
+                tiles_pulled: 0,
+                reused_local_tiles,
+                spans_done: 0,
+                spans_total: 0,
+            });
+        }
+        return Ok((
+            existing_len,
+            RemoteSlicePullStats {
+                remote_zim_size_bytes: existing_len,
+                tiles_pulled: 0,
+                reused_local_tiles,
+                span_count: 0,
+                raw_tile_bytes: 0,
+                coalesced_transfer_bytes: 0,
+                transfer_efficiency: 1.0,
+            },
+        ));
+    }
+
+    let remote_total_size = reader.head_size().await?;
+    validate_slice_bounds(&missing_slices, remote_total_size)?;
+
+    let spans = coalesce_tile_spans(&missing_slices, max_gap_bytes, max_span_bytes);
+    let total_expected_bytes: u64 = spans.iter().map(|sp| sp.length).sum();
+    let spans_total = spans.len();
+    let mut newly_fetched: Vec<(String, Vec<u8>)> = Vec::with_capacity(missing_slices.len());
     let mut raw_tile_bytes = 0u64;
     let mut coalesced_transfer_bytes = 0u64;
 
-    for span in &spans {
+    if let Some(ref cb) = on_progress {
+        cb(SlicePullProgress {
+            bytes_downloaded: 0,
+            total_bytes: total_expected_bytes,
+            tiles_pulled: 0,
+            reused_local_tiles,
+            spans_done: 0,
+            spans_total,
+        });
+    }
+
+    for (span_idx, span) in spans.iter().enumerate() {
         let buf = reader.read_range(span.start, span.length).await?;
         coalesced_transfer_bytes = coalesced_transfer_bytes.saturating_add(buf.len() as u64);
         for s in &span.slices {
@@ -1816,11 +2125,61 @@ pub async fn pull_remote_slices_to_zim(
                 }
             }
             raw_tile_bytes = raw_tile_bytes.saturating_add(tile_bytes.len() as u64);
-            tiles.push((tile_key, tile_bytes));
+            newly_fetched.push((tile_key, tile_bytes));
+        }
+        if let Some(ref cb) = on_progress {
+            cb(SlicePullProgress {
+                bytes_downloaded: coalesced_transfer_bytes,
+                total_bytes: total_expected_bytes,
+                tiles_pulled: newly_fetched.len(),
+                reused_local_tiles,
+                spans_done: span_idx + 1,
+                spans_total,
+            });
         }
     }
 
-    let zim_size = write_minimal_zim(out_path, metadata, &tiles)?;
+    let tiles_pulled = newly_fetched.len();
+    let mut merged_tiles: Vec<(String, Vec<u8>)> =
+        Vec::with_capacity(existing_tiles.len() + newly_fetched.len());
+    merged_tiles.extend(existing_tiles);
+    merged_tiles.extend(newly_fetched);
+
+    let mut merged_meta = metadata.clone();
+    merged_meta.bounds = union_bounds(existing_bounds, metadata.bounds);
+
+    // Atomic write via sibling temp file + rename so concurrent readers never observe a half-written ZIM.
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("slice.zim"),
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let tmp_path = out_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    let write_res = write_minimal_zim(&tmp_path, &merged_meta, &merged_tiles);
+    let zim_size = match write_res {
+        Ok(sz) => {
+            if let Err(err) = fs::rename(&tmp_path, out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            sz
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
     let efficiency = if coalesced_transfer_bytes > 0 {
         (raw_tile_bytes as f64 / coalesced_transfer_bytes as f64).min(1.0)
     } else {
@@ -1831,7 +2190,8 @@ pub async fn pull_remote_slices_to_zim(
         zim_size,
         RemoteSlicePullStats {
             remote_zim_size_bytes: remote_total_size,
-            tiles_pulled: tiles.len(),
+            tiles_pulled,
+            reused_local_tiles,
             span_count: spans.len(),
             raw_tile_bytes,
             coalesced_transfer_bytes,
@@ -1957,40 +2317,206 @@ fn infer_tile_path_and_mime(tile_key: &str, payload: &[u8]) -> (String, String) 
         || clean.ends_with(".png")
         || clean.ends_with(".jpg")
         || clean.ends_with(".jpeg")
-        || clean.ends_with(".pbf");
+        || clean.ends_with(".pbf")
+        || clean.ends_with(".mvt");
+
+    let is_png = payload.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_jpg = payload.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let is_webp = payload.len() >= 12 && &payload[0..4] == b"RIFF" && &payload[8..12] == b"WEBP";
+    let is_gzip = payload.len() >= 2 && payload[0] == 0x1F && payload[1] == 0x8B;
+    let is_vector_tier = clean.starts_with("streets/")
+        || clean.starts_with("tiles/streets/")
+        || clean.starts_with("streetzim/")
+        || clean.starts_with("tiles/streetzim/")
+        || clean.starts_with("land-tiles/")
+        || clean.starts_with("vector/")
+        || clean.starts_with("tiles/vector/")
+        || clean.starts_with("contours/")
+        || clean.starts_with("tiles/contours/");
+
+    let infer_ext = || -> &'static str {
+        if is_png {
+            "png"
+        } else if is_jpg {
+            "jpg"
+        } else if is_webp {
+            "webp"
+        } else if is_vector_tier || is_gzip {
+            "pbf"
+        } else {
+            "webp"
+        }
+    };
 
     let path = if clean.starts_with("tiles/") || clean.starts_with("land-tiles/") {
         if has_ext {
             clean.to_string()
-        } else if clean.starts_with("land-tiles/") {
-            format!("{clean}.pbf")
-        } else if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
-            format!("{clean}.png")
-        } else if payload.starts_with(&[0xFF, 0xD8, 0xFF]) {
-            format!("{clean}.jpg")
         } else {
-            format!("{clean}.webp")
+            format!("{clean}.{}", infer_ext())
         }
     } else if has_ext {
         format!("tiles/{clean}")
-    } else if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
-        format!("tiles/{clean}.png")
-    } else if payload.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        format!("tiles/{clean}.jpg")
     } else {
-        format!("tiles/{clean}.webp")
+        format!("tiles/{clean}.{}", infer_ext())
     };
 
     let mime = if path.ends_with(".png") {
         "image/png"
     } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
         "image/jpeg"
-    } else if path.ends_with(".pbf") {
+    } else if path.ends_with(".pbf") || path.ends_with(".mvt") {
         "application/x-protobuf"
     } else {
         "image/webp"
     };
     (path, mime.to_string())
+}
+
+fn build_inferred_slice_map_config(
+    out_path: &Path,
+    meta: &MinimalZimMetadata,
+    resolved_tiles: &[(String, String)],
+) -> String {
+    let fname = out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&meta.name);
+    let mut project = crate::zim_scan::infer_project(fname);
+    if project == "other" || project == "terrazim" {
+        let fallback_proj = crate::zim_scan::infer_project(&format!("{}.zim", meta.name));
+        if fallback_proj != "terrazim" && fallback_proj != "other" {
+            project = fallback_proj;
+        }
+    }
+
+    let mut sources = serde_json::Map::new();
+    let mut has_imagery = false;
+    let mut has_streets = false;
+    let mut has_terrain_base = false;
+    let mut has_terrain_lidar = false;
+    let mut has_marine = false;
+    let mut min_zoom: Option<u32> = None;
+    let mut max_zoom: Option<u32> = None;
+
+    for (path, _) in resolved_tiles {
+        let ext = path
+            .rsplit('.')
+            .next()
+            .filter(|e| matches!(*e, "webp" | "png" | "jpg" | "jpeg" | "pbf" | "mvt"))
+            .unwrap_or("webp");
+        let parts: Vec<&str> = path.split('/').collect();
+        // Extract zoom from tiles/<tier>/<z>/<x>/<y> or tiles/<z>/<x>/<y>
+        let z_opt = if parts.len() >= 5 && parts[0] == "tiles" {
+            parts[2].parse::<u32>().ok()
+        } else if parts.len() >= 4 && parts[0] == "tiles" {
+            parts[1].parse::<u32>().ok()
+        } else {
+            None
+        };
+        if let Some(z) = z_opt {
+            min_zoom = Some(min_zoom.map_or(z, |cur| cur.min(z)));
+            max_zoom = Some(max_zoom.map_or(z, |cur| cur.max(z)));
+        }
+
+        if path.starts_with("tiles/imagery/") {
+            has_imagery = true;
+            sources
+                .entry("imagery".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("tiles/imagery/{{z}}/{{x}}/{{y}}.{ext}")));
+        } else if path.starts_with("tiles/streets/") {
+            has_streets = true;
+            let tmpl = format!("tiles/streets/{{z}}/{{x}}/{{y}}.{ext}");
+            sources
+                .entry("vector".to_string())
+                .or_insert_with(|| serde_json::Value::String(tmpl.clone()));
+            sources
+                .entry("openmaptiles".to_string())
+                .or_insert_with(|| serde_json::Value::String(tmpl.clone()));
+            sources
+                .entry("tiles".to_string())
+                .or_insert_with(|| serde_json::Value::String(tmpl));
+        } else if path.starts_with("tiles/terrain-base/") {
+            has_terrain_base = true;
+            sources
+                .entry("terrainBase".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("tiles/terrain-base/{{z}}/{{x}}/{{y}}.{ext}")));
+        } else if path.starts_with("tiles/terrain-lidar/") {
+            has_terrain_lidar = true;
+            sources
+                .entry("terrainLidar".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("tiles/terrain-lidar/{{z}}/{{x}}/{{y}}.{ext}")));
+        } else if path.starts_with("tiles/terrain-uhd/") {
+            has_terrain_lidar = true;
+            sources
+                .entry("terrainLidar".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("tiles/terrain-uhd/{{z}}/{{x}}/{{y}}.{ext}")));
+        } else if path.starts_with("tiles/terrain-30m-compare/") {
+            sources
+                .entry("terrain30m".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("tiles/terrain-30m-compare/{{z}}/{{x}}/{{y}}.{ext}")));
+        } else if path.starts_with("tiles/marine/") || path.starts_with("tiles/terrain-s102/") {
+            has_marine = true;
+            let prefix = if path.starts_with("tiles/terrain-s102/") {
+                "tiles/terrain-s102"
+            } else {
+                "tiles/marine"
+            };
+            sources
+                .entry("marine".to_string())
+                .or_insert_with(|| serde_json::Value::String(format!("{prefix}/{{z}}/{{x}}/{{y}}.{ext}")));
+        }
+    }
+
+    if project == "terrazim" {
+        if has_imagery && !has_terrain_base && !has_terrain_lidar {
+            project = "imagery";
+        } else if has_streets && !has_terrain_base && !has_terrain_lidar {
+            project = "streetzim";
+        } else if has_marine && !has_terrain_base && !has_terrain_lidar {
+            project = "marinezim";
+        }
+    }
+
+    let layer_kind = match project {
+        "streetzim" => "streetzim",
+        "imagery" => "imagery",
+        "trails" => "trails",
+        "pois" => "pois",
+        "marinezim" => "marinezim",
+        "boundaries" => "boundaries",
+        "landcover" => "landcover",
+        "basemap" => "basemap",
+        "routing" => "routing",
+        "addresses" => "addresses",
+        _ => {
+            if has_terrain_lidar && !has_terrain_base && min_zoom.unwrap_or(0) >= 16 {
+                "terrain-uhd"
+            } else {
+                "terrazim"
+            }
+        }
+    };
+
+    let mut cfg = serde_json::json!({
+        "schema": "openmapzim.map-config.v1",
+        "dataOnly": true,
+        "project": project,
+        "layerKind": layer_kind,
+        "region": meta.region.as_deref().unwrap_or(&meta.name),
+        "title": meta.title,
+        "bounds": meta.bounds,
+        "tileCount": resolved_tiles.len(),
+        "sources": serde_json::Value::Object(sources),
+    });
+    if let Some(obj) = cfg.as_object_mut() {
+        if let Some(z) = min_zoom {
+            obj.insert("minZoom".to_string(), serde_json::json!(z));
+        }
+        if let Some(z) = max_zoom {
+            obj.insert("maxZoom".to_string(), serde_json::json!(z));
+        }
+    }
+    cfg.to_string()
 }
 
 /// Writes a structurally valid openZIM 6.2 archive (`ZIM\x04`, uncompressed cluster,
@@ -2084,17 +2610,14 @@ pub fn write_minimal_zim(
         stub_html.into_bytes(),
     );
 
+    let resolved_tiles: Vec<(String, String)> = tiles
+        .iter()
+        .map(|(tile_key, bytes)| infer_tile_path_and_mime(tile_key, bytes))
+        .collect();
+
     let cfg_json = match &meta.map_config_json {
         Some(s) if !s.trim().is_empty() => s.clone(),
-        _ => serde_json::json!({
-            "schema": "openmapzim.map-config.v1",
-            "dataOnly": true,
-            "region": meta.region.as_deref().unwrap_or(&meta.name),
-            "title": meta.title,
-            "bounds": meta.bounds,
-            "tileCount": tiles.len(),
-        })
-        .to_string(),
+        _ => build_inferred_slice_map_config(out_path, meta, &resolved_tiles),
     };
     push_entry(
         b'C',
@@ -2104,8 +2627,7 @@ pub fn write_minimal_zim(
         cfg_json.into_bytes(),
     );
 
-    for (tile_key, bytes) in tiles {
-        let (path, mime) = infer_tile_path_and_mime(tile_key, bytes);
+    for ((path, mime), (_, bytes)) in resolved_tiles.into_iter().zip(tiles.iter()) {
         push_entry(b'C', path, String::new(), mime, bytes.clone());
     }
 
@@ -2857,5 +3379,250 @@ mod tests {
         )
         .await
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn slice_writer_infers_pbf_mime_map_config_sources_and_rejects_empty_slices() {
+        let dir = TempDir::new().unwrap();
+
+        // 1. Gzipped MVT streets tile must become .pbf + application/x-protobuf (never .webp!)
+        let gzip_mvt: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03];
+        let (st_path, st_mime) = infer_tile_path_and_mime("streets/10/275/429", &gzip_mvt);
+        assert_eq!(st_path, "tiles/streets/10/275/429.pbf");
+        assert_eq!(st_mime, "application/x-protobuf");
+
+        // 2. Real RIFF/WEBP imagery tile keeps .webp + image/webp
+        let webp_bytes: Vec<u8> = b"RIFF\x10\x00\x00\x00WEBPVP8 \x00\x00\x00\x00".to_vec();
+        let (img_path, img_mime) = infer_tile_path_and_mime("imagery/12/1107/1717", &webp_bytes);
+        assert_eq!(img_path, "tiles/imagery/12/1107/1717.webp");
+        assert_eq!(img_mime, "image/webp");
+
+        // 3. write_minimal_zim emits project, layerKind, and sources for imagery & streets slices
+        let img_out = dir.path().join("slice_nosignal_imagery_us_fl_z13_2026-12.zim");
+        write_minimal_zim(
+            &img_out,
+            &MinimalZimMetadata {
+                name: "us-fl".into(),
+                title: "Florida · Satellite & Aerial Imagery".into(),
+                region: Some("us-fl".into()),
+                bounds: Some([-87.63, 24.5, -80.03, 31.0]),
+                ..Default::default()
+            },
+            &[("imagery/12/1107/1717".into(), webp_bytes.clone())],
+        )
+        .unwrap();
+        let img_arch = crate::zim_reader::ZimArchive::open(&img_out).unwrap();
+        let (cfg_bytes, _) = img_arch.get_content("map-config.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes).unwrap();
+        assert_eq!(cfg["project"], "imagery");
+        assert_eq!(cfg["layerKind"], "imagery");
+        assert_eq!(cfg["sources"]["imagery"], "tiles/imagery/{z}/{x}/{y}.webp");
+        assert_eq!(cfg["minZoom"], 12);
+        assert_eq!(cfg["maxZoom"], 12);
+
+        let st_out = dir.path().join("slice_nosignal_streets_us_fl_2026-12.zim");
+        write_minimal_zim(
+            &st_out,
+            &MinimalZimMetadata {
+                name: "us_fl".into(),
+                title: "OSM Streets & Waterways — Florida".into(),
+                region: Some("us_fl".into()),
+                ..Default::default()
+            },
+            &[("streets/10/275/429".into(), gzip_mvt.clone())],
+        )
+        .unwrap();
+        let st_arch = crate::zim_reader::ZimArchive::open(&st_out).unwrap();
+        let (st_cfg_bytes, _) = st_arch.get_content("map-config.json").unwrap();
+        let st_cfg: serde_json::Value = serde_json::from_slice(&st_cfg_bytes).unwrap();
+        assert_eq!(st_cfg["project"], "streetzim");
+        assert_eq!(st_cfg["layerKind"], "streetzim");
+        assert_eq!(st_cfg["sources"]["vector"], "tiles/streets/{z}/{x}/{y}.pbf");
+        assert!(st_arch.has_content("tiles/streets/10/275/429.pbf"));
+
+        // 4. pull_remote_slices_to_zim rejects 0-tile pulls without writing empty 1 KB stub
+        struct DummyEmptyReader;
+        impl RemoteRangeReader for DummyEmptyReader {
+            fn provider_kind(&self) -> RemoteProviderKind {
+                RemoteProviderKind::S3Compatible
+            }
+            fn head_size<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'a>> {
+                Box::pin(async { Ok(64) })
+            }
+            fn read_range<'a>(
+                &'a self,
+                _offset: u64,
+                _length: u64,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
+                Box::pin(async { unreachable!("must not read remote ranges when slices is empty") })
+            }
+        }
+        let empty_out = dir.path().join("slice_nosignal_trails_fed_us_fl_2026-12.zim");
+        let err = pull_remote_slices_to_zim(
+            &DummyEmptyReader,
+            &[],
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+            &empty_out,
+            &MinimalZimMetadata::default(),
+            None,
+        )
+        .await
+        .expect_err("0-tile slice pull must fail instead of writing empty stub");
+        assert!(err.to_string().contains("empty slice"));
+        assert!(!empty_out.exists(), "must not write empty stub .zim on disk");
+    }
+
+    #[tokio::test]
+    async fn additive_delta_merge_reuses_local_tiles_and_fetches_only_missing_spans() {
+        let dir = TempDir::new().unwrap();
+        let out_path = dir
+            .path()
+            .join("slice_nosignal_imagery_us_fl_z13_2026-12.zim");
+
+        let t1 = b"RIFF\x10\x00\x00\x00WEBPVP8 \x11\x11\x11\x11".to_vec();
+        let t2 = b"RIFF\x10\x00\x00\x00WEBPVP8 \x22\x22\x22\x22".to_vec();
+        let t3 = b"RIFF\x10\x00\x00\x00WEBPVP8 \x33\x33\x33\x33".to_vec();
+
+        // Seed existing slice with t1 + t2
+        write_minimal_zim(
+            &out_path,
+            &MinimalZimMetadata {
+                name: "us-fl".into(),
+                title: "Florida Imagery".into(),
+                region: Some("us-fl".into()),
+                bounds: Some([-83.0, 27.0, -82.0, 28.0]),
+                ..Default::default()
+            },
+            &[
+                ("imagery/12/1107/1717".into(), t1.clone()),
+                ("imagery/12/1107/1718".into(), t2.clone()),
+            ],
+        )
+        .unwrap();
+
+        // Remote backing buffer holds t1 at 0, t2 at 1024, t3 at 2048
+        let mut backing = vec![0u8; 4096];
+        backing[0..t1.len()].copy_from_slice(&t1);
+        backing[1024..1024 + t2.len()].copy_from_slice(&t2);
+        backing[2048..2048 + t3.len()].copy_from_slice(&t3);
+
+        struct RecordingReader {
+            data: Vec<u8>,
+            reads: Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+        }
+        impl RemoteRangeReader for RecordingReader {
+            fn provider_kind(&self) -> RemoteProviderKind {
+                RemoteProviderKind::S3Compatible
+            }
+            fn head_size<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'a>> {
+                let len = self.data.len() as u64;
+                Box::pin(async move { Ok(len) })
+            }
+            fn read_range<'a>(
+                &'a self,
+                offset: u64,
+                length: u64,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
+                let s = offset as usize;
+                let e = (offset + length) as usize;
+                let slice = self.data[s..e].to_vec();
+                self.reads.lock().unwrap().push((offset, length));
+                Box::pin(async move { Ok(slice) })
+            }
+        }
+
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reader = RecordingReader {
+            data: backing,
+            reads: Arc::clone(&reads),
+        };
+        let requested = vec![
+            TileSliceRef {
+                tier: "imagery".into(),
+                z: 12,
+                x: 1107,
+                y: 1717,
+                offset: 0,
+                length: t1.len() as u64,
+            },
+            TileSliceRef {
+                tier: "imagery".into(),
+                z: 12,
+                x: 1107,
+                y: 1718,
+                offset: 1024,
+                length: t2.len() as u64,
+            },
+            TileSliceRef {
+                tier: "imagery".into(),
+                z: 12,
+                x: 1107,
+                y: 1719,
+                offset: 2048,
+                length: t3.len() as u64,
+            },
+        ];
+
+        let progress_events = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let pe = Arc::clone(&progress_events);
+        let (_sz, stats) = pull_remote_slices_to_zim_with_progress(
+            &reader,
+            &requested,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+            &out_path,
+            &MinimalZimMetadata {
+                name: "us-fl".into(),
+                title: "Florida Imagery".into(),
+                region: Some("us-fl".into()),
+                bounds: Some([-82.5, 27.5, -81.5, 28.5]),
+                ..Default::default()
+            },
+            None,
+            Some(Arc::new(move |p| {
+                pe.lock().unwrap().push(p.spans_done);
+            })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(stats.reused_local_tiles, 2, "must reuse both existing tiles");
+        assert_eq!(stats.tiles_pulled, 1, "must fetch ONLY the 1 missing delta tile");
+        assert_eq!(
+            reads.lock().unwrap().as_slice(),
+            &[(2048, t3.len() as u64)],
+            "HTTP 206 Range must fetch ONLY missing tile t3"
+        );
+        assert!(progress_events.lock().unwrap().contains(&1));
+
+        // Verify merged archive contains ALL 3 tiles + unioned bounds!
+        let merged = crate::zim_reader::ZimArchive::open(&out_path).unwrap();
+        assert_eq!(merged.get_content("tiles/imagery/12/1107/1717.webp").unwrap().0, t1);
+        assert_eq!(merged.get_content("tiles/imagery/12/1107/1718.webp").unwrap().0, t2);
+        assert_eq!(merged.get_content("tiles/imagery/12/1107/1719.webp").unwrap().0, t3);
+        let (cfg_raw, _) = merged.get_content("map-config.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_slice(&cfg_raw).unwrap();
+        assert_eq!(cfg["tileCount"], 3);
+        assert_eq!(cfg["bounds"], serde_json::json!([-83.0, 27.0, -81.5, 28.5]));
+
+        // Second identical pull must hit 100% local reuse with ZERO HTTP range reads!
+        reads.lock().unwrap().clear();
+        let (_sz2, stats2) = pull_remote_slices_to_zim(
+            &reader,
+            &requested,
+            DEFAULT_COALESCE_MAX_GAP_BYTES,
+            DEFAULT_COALESCE_MAX_SPAN_BYTES,
+            &out_path,
+            &MinimalZimMetadata::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats2.reused_local_tiles, 3);
+        assert_eq!(stats2.tiles_pulled, 0);
+        assert!(reads.lock().unwrap().is_empty());
     }
 }

@@ -190,14 +190,25 @@ export function inferIsDuplicatePilot(pack: CatalogPack): boolean {
 export function inferSliceable(pack: CatalogPack): boolean {
   if (typeof pack.sliceable === "boolean") return pack.sliceable;
   const cat = inferCategory(pack);
-  if (cat === "routing" || cat === "addresses") return false;
+  if (
+    cat === "routing" ||
+    cat === "addresses" ||
+    cat === "trails" ||
+    cat === "pois" ||
+    cat === "boundaries" ||
+    cat === "landcover" ||
+    cat === "knowledge" ||
+    cat === "apps"
+  ) {
+    return false;
+  }
   return (
     cat === "terrain" ||
     cat === "terrain-uhd" ||
     cat === "imagery" ||
+    cat === "streets" ||
     cat === "marine" ||
-    cat === "marine-uhd" ||
-    cat === "trails"
+    cat === "marine-uhd"
   );
 }
 

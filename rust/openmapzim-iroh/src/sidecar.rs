@@ -44,6 +44,7 @@ use crate::{
         select_tiles_for_bullseye, BullseyeLocation, ZimSpatialIndex,
     },
     leaderboard::{decode_receipt_frame_str, MAX_PENDING_RECEIPTS},
+    mdns_broadcaster::DiscoveredLanPeer,
     metrics_db::PrometheusExtra,
     policy::{
         BwprobeResult, PeerLiveMetric, PolicyEngine, PolicyError, PolicyUpdate, QuotasUpdate,
@@ -53,9 +54,10 @@ use crate::{
     private_sync::{LiveBeacon, PrivateSyncNode, TrackSegment},
     qr_svg::{encode_qr_svg, handle_file_qr, handle_node_qr},
     remote_range::{
-        coalesce_tile_spans, fetch_remote_zim_idx, pull_remote_slices_to_zim,
-        validate_slice_bounds, MinimalZimMetadata, RemoteRangeError, RemoteSourceConfig,
-        DEFAULT_COALESCE_MAX_GAP_BYTES, DEFAULT_COALESCE_MAX_SPAN_BYTES,
+        coalesce_tile_spans, fetch_remote_zim_idx, pull_remote_slices_to_zim_with_progress,
+        validate_slice_bounds, LanPeerRangeReader, MinimalZimMetadata, RemoteRangeError,
+        RemoteRangeReader, RemoteSourceConfig, SlicePullProgress, DEFAULT_COALESCE_MAX_GAP_BYTES,
+        DEFAULT_COALESCE_MAX_SPAN_BYTES,
     },
     router::{
         filter_public_endpoint_addr, run_bwprobe_quic, strip_ip_addrs_only, MeshRouter,
@@ -87,8 +89,8 @@ use crate::{
     },
     zim_reader::{inspect_zim_summary, ResolvedEntry, ZimArchive, ZimError, ZimRegistry},
     zim_scan::{
-        compute_storage_summary, infer_project, is_private_track_path, read_idx_header_metadata,
-        ZimScanCache,
+        compute_storage_summary, infer_project, is_broken_legacy_slice_stub, is_private_track_path,
+        read_idx_header_metadata, ZimScanCache,
     },
 };
 
@@ -225,6 +227,7 @@ pub struct SidecarState {
     pub bootstrap: Arc<BootstrapClient>,
     pub public_catalog_cache: Arc<RwLock<PublicCatalogCache>>,
     pub zim_registry: Arc<ZimRegistry>,
+    pub lan_mdns_peers: Arc<RwLock<HashMap<String, DiscoveredLanPeer>>>,
     pub mdns_enabled: bool,
     pub mdns_services: Vec<String>,
     pub quic_port: u16,
@@ -343,6 +346,7 @@ impl SidecarState {
             bootstrap: Arc::new(BootstrapClient::default_in_memory()),
             public_catalog_cache: Arc::new(RwLock::new(PublicCatalogCache::default())),
             zim_registry: Arc::new(ZimRegistry::new()),
+            lan_mdns_peers: Arc::new(RwLock::new(HashMap::new())),
             mdns_enabled: false,
             mdns_services: Vec::new(),
             quic_port: 0,
@@ -434,6 +438,17 @@ impl SidecarState {
                 if !is_safe_public_download_filename(fname) || is_private_track_path(&p) {
                     continue;
                 }
+                let disk_meta = fs::metadata(&p).ok();
+                let disk_len = disk_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let disk_mtime_ns = disk_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                if is_broken_legacy_slice_stub(fname, disk_len, None) {
+                    continue;
+                }
                 let archive_id = fname
                     .strip_suffix(".zim")
                     .or_else(|| fname.strip_suffix(".ZIM"))
@@ -444,9 +459,8 @@ impl SidecarState {
                 }
                 let already_current = self.zim_registry.get(&archive_id).is_some_and(|reg| {
                     reg.path.as_deref() == Some(p.as_path())
-                        && fs::metadata(&p)
-                            .map(|m| m.len() == reg.summary.size_bytes)
-                            .unwrap_or(false)
+                        && reg.file_len == disk_len
+                        && reg.modified_unix_ns == disk_mtime_ns
                 });
                 if !already_current {
                     if let Err(err) = self.zim_registry.register_path(&p, None, origin) {
@@ -1276,6 +1290,9 @@ fn build_catalog_item_json(path: &Path, seeded_b3: Option<&str>) -> Option<(Valu
         if s.is_private {
             return None;
         }
+        if is_broken_legacy_slice_stub(&s.filename, s.size_bytes, s.tile_count) {
+            return None;
+        }
         let b3_root = seeded_b3.map(str::to_string);
         let data_only = !s.is_ui_pack;
         let layer_kind = s
@@ -1351,6 +1368,13 @@ fn build_catalog_item_json(path: &Path, seeded_b3: Option<&str>) -> Option<(Valu
     } else {
         None
     };
+    if is_broken_legacy_slice_stub(
+        &filename,
+        size_bytes,
+        idx_meta.as_ref().and_then(|m| m.tile_count),
+    ) {
+        return None;
+    }
     let is_ui = project == "viewer";
     let b3_root = seeded_b3.map(str::to_string);
     let item = json!({
@@ -1408,6 +1432,8 @@ fn build_or_get_public_catalog_json(state: &SidecarState, force_refresh: bool) -
                 .or_insert_with(|| root_hex.clone());
         }
     }
+
+    let _ = state.zim_registry.reload_all_changed();
 
     // Enumerate public `.zim` files deterministically across scan dirs.
     let mut seen_names = std::collections::HashSet::<String>::new();
@@ -1736,7 +1762,8 @@ async fn serve_desktop_zim_entry(
         return (StatusCode::FORBIDDEN, "Forbidden path").into_response();
     }
 
-    // Lazy-mount archive on demand if it was copied into downloads after startup warmup.
+    // Lazy-mount archive on demand, or hot-reload if its `(file_len, mtime)` changed on disk
+    // (e.g., after an additive PACE slice overwrite) so running nodes never serve stale 404s.
     if state.zim_registry.get(archive_id).is_none() {
         let candidate_name = format!("{archive_id}.zim");
         if is_safe_public_download_filename(&candidate_name) {
@@ -1744,6 +1771,8 @@ async fn serve_desktop_zim_entry(
                 let _ = state.register_zim_file(&found_path);
             }
         }
+    } else {
+        let _ = state.zim_registry.reload_if_changed(archive_id);
     }
 
     let is_head = *method == Method::HEAD;
@@ -1827,10 +1856,18 @@ fn serve_zim_entry_sync(
                     && bytes.len() >= 2
                     && bytes[0] == 0x1F
                     && bytes[1] == 0x8B;
+                let content_type = if is_vector_tile
+                    && (resolved.mimetype.eq_ignore_ascii_case("image/webp")
+                        || resolved.mimetype.eq_ignore_ascii_case("application/octet-stream"))
+                {
+                    "application/x-protobuf"
+                } else {
+                    resolved.mimetype.as_str()
+                };
                 let body = if is_head { Body::empty() } else { Body::from(bytes) };
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, resolved.mimetype.as_str())
+                    .header(header::CONTENT_TYPE, content_type)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ETAG, etag.as_str())
                     .header(header::CONTENT_LENGTH, len)
@@ -6149,6 +6186,16 @@ async fn handle_remote_slice_estimate(State(state): State<SidecarState>, body: S
     } else {
         select_all_tiles(&idx)
     };
+    if slices.is_empty() {
+        return json_no_store(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "No matching tiles found in remote .zim.idx for requested area; download full pack instead.",
+                "code": "EMPTY_SLICE_NO_TILES",
+                "fallback_full_download": true,
+            }),
+        );
+    }
     if let Err(e) = validate_slice_bounds(&slices, remote_zim_size_bytes) {
         return remote_error_response(e);
     }
@@ -6194,16 +6241,125 @@ async fn handle_remote_slice_estimate(State(state): State<SidecarState>, body: S
         .into_response()
 }
 
+fn derive_slice_source_filename(
+    req_output_filename: Option<&str>,
+    source: &RemoteSourceConfig,
+) -> Option<String> {
+    if let Some(out_f) = req_output_filename {
+        let base = out_f
+            .trim()
+            .strip_prefix("slice_")
+            .unwrap_or(out_f.trim())
+            .to_string();
+        if is_safe_public_download_filename(&base) {
+            return Some(base);
+        }
+    }
+    if let RemoteSourceConfig::S3Compatible {
+        presigned_url: Some(ref u),
+        ..
+    } = source
+    {
+        if let Ok(parsed) = reqwest::Url::parse(u) {
+            if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next_back()) {
+                let clean = seg.trim();
+                if is_safe_public_download_filename(clean) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn probe_lan_peer_for_slice(
+    lan_peers: &Arc<RwLock<HashMap<String, DiscoveredLanPeer>>>,
+    filename: &str,
+) -> Option<(Arc<dyn RemoteRangeReader>, Arc<dyn RemoteRangeReader>, DiscoveredLanPeer)> {
+    let candidates: Vec<DiscoveredLanPeer> = lan_peers.read().values().cloned().collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let idx_filename = format!("{filename}.idx");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(1200))
+        .build()
+        .ok()?;
+
+    for peer in candidates {
+        if !crate::policy::is_lan_or_local_ip(peer.ip) || peer.http_port == 0 {
+            continue;
+        }
+        let base = peer.http_base_url();
+        let zim_url = format!("{base}/downloads/{filename}");
+        let idx_url = format!("{base}/downloads/{idx_filename}");
+        let Ok(zim_head) = client.head(&zim_url).send().await else {
+            continue;
+        };
+        if !zim_head.status().is_success() {
+            continue;
+        }
+        let accepts_range = zim_head
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase().contains("bytes"))
+            .unwrap_or(false);
+        if !accepts_range {
+            continue;
+        }
+        let Ok(idx_head) = client.head(&idx_url).send().await else {
+            continue;
+        };
+        if !idx_head.status().is_success() {
+            continue;
+        }
+        let label = if peer.site.trim().is_empty() {
+            format!("lan:{}", peer.ip)
+        } else {
+            format!("lan:{}", peer.site.trim())
+        };
+        if let (Ok(zr), Ok(ir)) = (
+            LanPeerRangeReader::new(peer.ip, peer.http_port, filename, label.clone()),
+            LanPeerRangeReader::new(peer.ip, peer.http_port, &idx_filename, label),
+        ) {
+            return Some((Arc::new(zr), Arc::new(ir), peer));
+        }
+    }
+    None
+}
+
 async fn handle_remote_slice_pull(State(state): State<SidecarState>, body: String) -> Response {
     state.policy.metrics_db().inc_http_request();
     let (source, req) = match parse_remote_slice_request(&body) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let (zim_reader, idx_reader) = match source.build_readers() {
-        Ok(r) => r,
-        Err(e) => return remote_error_response(e),
+
+    // LAN mDNS-first routing: if a discovered LAN peer already serves `/downloads/<filename>`
+    // + `.idx` with HTTP 206 Range, slice straight off LAN before hitting remote R2!
+    let source_filename = derive_slice_source_filename(req.output_filename.as_deref(), &source);
+    let lan_match = if let Some(ref fname) = source_filename {
+        probe_lan_peer_for_slice(&state.lan_mdns_peers, fname).await
+    } else {
+        None
     };
+
+    let (zim_reader, idx_reader, active_lan_peer): (
+        Arc<dyn RemoteRangeReader>,
+        Option<Arc<dyn RemoteRangeReader>>,
+        Option<DiscoveredLanPeer>,
+    ) = if let Some((lan_z, lan_i, peer)) = lan_match {
+        (lan_z, Some(lan_i), Some(peer))
+    } else {
+        match source.build_readers() {
+            Ok((zr, ir)) => (Arc::from(zr), ir.map(Arc::from), None),
+            Err(e) => return remote_error_response(e),
+        }
+    };
+
     let (idx, _) = match resolve_remote_idx(
         &state,
         &source,
@@ -6223,6 +6379,16 @@ async fn handle_remote_slice_pull(State(state): State<SidecarState>, body: Strin
     } else {
         select_all_tiles(&idx)
     };
+    if slices.is_empty() {
+        return json_no_store(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "No matching tiles found in remote .zim.idx for requested area; download full pack instead.",
+                "code": "EMPTY_SLICE_NO_TILES",
+                "fallback_full_download": true,
+            }),
+        );
+    }
 
     let target_path = if let Some(ref p) = req.out_path {
         let trimmed = p.trim();
@@ -6309,7 +6475,101 @@ async fn handle_remote_slice_pull(State(state): State<SidecarState>, body: Strin
         );
     }
 
-    match pull_remote_slices_to_zim(
+    // Publish a live SyncJobStatus so `/api/mesh/sync/jobs` streams MB/s, %, and source badges
+    // during `.zim.idx` range slicing!
+    let now_iso = Utc::now().to_rfc3339();
+    let job_id = format!(
+        "slice-{}-{}",
+        Utc::now().timestamp_millis(),
+        target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("pack")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(10)
+            .collect::<String>()
+    );
+    let path_kind_str = if active_lan_peer.is_some() {
+        "lan_mdns".to_string()
+    } else {
+        "http_range_webseed".to_string()
+    };
+    let peer_contrib_key = match &active_lan_peer {
+        Some(p) if !p.site.trim().is_empty() => format!("lan:{}", p.site.trim()),
+        Some(p) => format!("lan:{}", p.ip),
+        None => "webseed_http".to_string(),
+    };
+    let job_filename = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToOwned::to_owned);
+    let job_lock: StdJobLock = Arc::new(std::sync::RwLock::new(SyncJobStatus {
+        job_id: job_id.clone(),
+        blake3_root: format!("slice:{}", job_filename.as_deref().unwrap_or("aoi")),
+        filename: job_filename,
+        size_bytes: est_slice_bytes,
+        piece_size_bytes: DEFAULT_PIECE_SIZE_BYTES,
+        pieces_total: slices.len().max(1),
+        pieces_done: 0,
+        skipped_verified_pieces: 0,
+        bytes_downloaded: 0,
+        progress_pct: 0.0,
+        throughput_kib_s: 0.0,
+        phase: SchedulerPhase::RarestFirst,
+        phases_visited: vec![SchedulerPhase::RarestFirst],
+        peer_contributions: Default::default(),
+        path_kinds: vec![path_kind_str.clone()],
+        observed_rtt_ms: None,
+        origin_upload_ratio: 0.0,
+        endgame_duplicate_bytes: 0,
+        status: "running".to_string(),
+        error_code: None,
+        error_message: None,
+        verified: false,
+        started_at: now_iso.clone(),
+        updated_at: now_iso,
+    }));
+    {
+        let mut jobs = state.sync_jobs.write();
+        let mut order = state.job_order.write();
+        jobs.insert(job_id.clone(), Arc::clone(&job_lock));
+        order.push(job_id.clone());
+        prune_sync_jobs(&mut jobs, &mut order, MAX_SYNC_JOBS, SYNC_JOB_TTL_SECS, Utc::now());
+    }
+
+    let t_pull_start = Instant::now();
+    let cb_job = Arc::clone(&job_lock);
+    let cb_path_kind = path_kind_str.clone();
+    let cb_peer_key = peer_contrib_key.clone();
+    let progress_cb: Arc<dyn Fn(SlicePullProgress) + Send + Sync> =
+        Arc::new(move |p: SlicePullProgress| {
+            let elapsed_s = t_pull_start.elapsed().as_secs_f64().max(0.001);
+            let kib_s = ((p.bytes_downloaded as f64) / 1024.0) / elapsed_s;
+            let pct = if p.total_bytes > 0 {
+                ((p.bytes_downloaded as f64 / p.total_bytes as f64) * 100.0).min(99.5)
+            } else if p.spans_total > 0 {
+                ((p.spans_done as f64 / p.spans_total as f64) * 100.0).min(99.5)
+            } else {
+                100.0
+            };
+            if let Ok(mut g) = cb_job.write() {
+                g.size_bytes = p.total_bytes.max(p.bytes_downloaded);
+                g.bytes_downloaded = p.bytes_downloaded;
+                g.pieces_done = p.tiles_pulled + p.reused_local_tiles;
+                g.skipped_verified_pieces = p.reused_local_tiles;
+                g.progress_pct = (pct * 10.0).round() / 10.0;
+                g.throughput_kib_s = (kib_s * 10.0).round() / 10.0;
+                g.path_kinds = vec![cb_path_kind.clone()];
+                if p.bytes_downloaded > 0 {
+                    g.peer_contributions
+                        .insert(cb_peer_key.clone(), p.bytes_downloaded);
+                }
+                g.updated_at = Utc::now().to_rfc3339();
+            }
+        });
+
+    match pull_remote_slices_to_zim_with_progress(
         zim_reader.as_ref(),
         &slices,
         max_gap,
@@ -6317,26 +6577,80 @@ async fn handle_remote_slice_pull(State(state): State<SidecarState>, body: Strin
         &target_path,
         &meta,
         req.expected_tile_blake3.as_ref(),
+        Some(progress_cb),
     )
     .await
     {
-        Ok((zim_size_bytes, stats)) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "provider": source.provider_kind().as_str(),
-                "output_path": target_path.display().to_string(),
-                "zim_size_bytes": zim_size_bytes,
-                "tiles_pulled": stats.tiles_pulled,
-                "span_count": stats.span_count,
-                "raw_tile_bytes": stats.raw_tile_bytes,
-                "coalesced_transfer_bytes": stats.coalesced_transfer_bytes,
-                "transfer_efficiency": stats.transfer_efficiency,
-                "quota_warning_15gb": source.quota_warning_15gb(),
-            })),
-        )
-            .into_response(),
-        Err(e) => remote_error_response(e),
+        Ok((zim_size_bytes, stats)) => {
+            // Immediately refresh ZimRegistry + invalidate catalog cache so the running node
+            // serves all merged/new tiles immediately with zero stale 404s!
+            let _ = state
+                .zim_registry
+                .register_path(&target_path, None, "remote_slice");
+            state.public_catalog_cache.write().invalidate();
+
+            if let Some(ref peer) = active_lan_peer {
+                if stats.coalesced_transfer_bytes > 0 {
+                    let _ = state.policy.check_and_record_transfer_with_addr(
+                        &peer.node_id,
+                        Some(peer.ip),
+                        Some(&peer.http_base_url()),
+                        "lan_mdns",
+                        false,
+                        stats.coalesced_transfer_bytes,
+                        None,
+                    );
+                }
+            }
+
+            if let Ok(mut g) = job_lock.write() {
+                let elapsed_s = t_pull_start.elapsed().as_secs_f64().max(0.001);
+                let final_bytes = stats.coalesced_transfer_bytes;
+                g.size_bytes = final_bytes.max(zim_size_bytes);
+                g.bytes_downloaded = final_bytes;
+                g.pieces_done = stats.tiles_pulled + stats.reused_local_tiles;
+                g.skipped_verified_pieces = stats.reused_local_tiles;
+                g.progress_pct = 100.0;
+                if final_bytes > 0 {
+                    g.throughput_kib_s = (((final_bytes as f64) / 1024.0) / elapsed_s * 10.0).round() / 10.0;
+                    g.peer_contributions
+                        .insert(peer_contrib_key.clone(), final_bytes);
+                }
+                g.path_kinds = vec![path_kind_str.clone()];
+                g.status = "completed".to_string();
+                g.verified = true;
+                g.updated_at = Utc::now().to_rfc3339();
+            }
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "ok",
+                    "job_id": job_id,
+                    "provider": if active_lan_peer.is_some() { "lan_mdns" } else { source.provider_kind().as_str() },
+                    "source_kind": path_kind_str,
+                    "path_kinds": [path_kind_str],
+                    "output_path": target_path.display().to_string(),
+                    "zim_size_bytes": zim_size_bytes,
+                    "tiles_pulled": stats.tiles_pulled,
+                    "reused_local_tiles": stats.reused_local_tiles,
+                    "span_count": stats.span_count,
+                    "raw_tile_bytes": stats.raw_tile_bytes,
+                    "coalesced_transfer_bytes": stats.coalesced_transfer_bytes,
+                    "transfer_efficiency": stats.transfer_efficiency,
+                    "quota_warning_15gb": source.quota_warning_15gb(),
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            if let Ok(mut g) = job_lock.write() {
+                g.status = "failed".to_string();
+                g.error_message = Some(e.to_string());
+                g.updated_at = Utc::now().to_rfc3339();
+            }
+            remote_error_response(e)
+        }
     }
 }
 
@@ -10466,6 +10780,45 @@ mod tests {
             bin_resp.headers().get(header::CONTENT_ENCODING).is_none(),
             "non-vector blob must NOT emit Content-Encoding"
         );
+
+        // 4. Legacy miswritten streets slice storing gzipped MVT at tiles/streets/{z}/{x}/{y}.webp
+        //    must be rescued when requested as .pbf with application/x-protobuf + Content-Encoding: gzip!
+        let legacy_zim = dir.path().join("slice_nosignal_streets_us_fl_legacy.zim");
+        crate::remote_range::write_minimal_zim(
+            &legacy_zim,
+            &crate::remote_range::MinimalZimMetadata {
+                name: "us_fl".into(),
+                title: "Florida Legacy Streets Slice".into(),
+                region: Some("us_fl".into()),
+                ..Default::default()
+            },
+            &[("tiles/streets/10/275/429.webp".into(), gzip_pbf.clone())],
+        )
+        .unwrap();
+        registry
+            .register_path(&legacy_zim, None, "test")
+            .expect("register legacy streets slice");
+        for req_path in ["tiles/10/275/429.pbf", "tiles/streets/10/275/429.pbf"] {
+            let rescued = serve_zim_entry_sync(
+                &registry,
+                "slice_nosignal_streets_us_fl_legacy",
+                req_path,
+                None,
+                false,
+                false,
+            );
+            assert_eq!(rescued.status(), StatusCode::OK, "req_path={req_path}");
+            assert_eq!(
+                rescued.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/x-protobuf"),
+                "legacy streets .webp rescue must override Content-Type to application/x-protobuf"
+            );
+            assert_eq!(
+                rescued.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "legacy streets .webp rescue must emit Content-Encoding: gzip"
+            );
+        }
     }
 
     #[test]
@@ -10586,5 +10939,191 @@ mod tests {
         assert_eq!(airgap_ui, DESKTOP_UI_ZIM_CSP_EMBED);
         assert!(!airgap_content.contains("openstreetmap.org"));
         assert!(airgap_content.contains("tauri://localhost"));
+    }
+
+    #[tokio::test]
+    async fn slice_pull_uses_lan_mdns_peer_first_streams_sync_job_and_hot_reloads_registry() {
+        let dir = TempDir::new().unwrap();
+        let lan_dl_dir = dir.path().join("lan_peer_downloads");
+        let client_dl_dir = dir.path().join("client_downloads");
+        fs::create_dir_all(&lan_dl_dir).unwrap();
+        fs::create_dir_all(&client_dl_dir).unwrap();
+
+        // Build a mock LAN peer HTTP server serving `/downloads/nosignal_imagery_us_fl.zim` + `.idx`
+        let t1 = b"RIFF\x10\x00\x00\x00WEBPVP8 \xaa\xaa\xaa\xaa".to_vec();
+        let t2 = b"RIFF\x10\x00\x00\x00WEBPVP8 \xbb\xbb\xbb\xbb".to_vec();
+        let mut backing = vec![0u8; 4096];
+        backing[0..t1.len()].copy_from_slice(&t1);
+        backing[1024..1024 + t2.len()].copy_from_slice(&t2);
+        let idx_json = serde_json::json!({
+            "schema": "openmapzim.spatial-index.v1",
+            "zim_filename": "nosignal_imagery_us_fl.zim",
+            "size_bytes": backing.len(),
+            "region": "us-fl",
+            "title": "Florida Imagery",
+            "bounds": [-83.0, 27.0, -82.0, 28.0],
+            "tile_count": 2,
+            "tiers": {
+                "imagery": {
+                    "12/1107/1717": [0, t1.len()],
+                    "12/1107/1718": [1024, t2.len()]
+                }
+            }
+        });
+        fs::write(lan_dl_dir.join("nosignal_imagery_us_fl.zim"), &backing).unwrap();
+        fs::write(
+            lan_dl_dir.join("nosignal_imagery_us_fl.zim.idx"),
+            serde_json::to_vec(&idx_json).unwrap(),
+        )
+        .unwrap();
+
+        // Serve LAN peer via a real axum SidecarState router on loopback
+        let lan_policy = PolicyEngine::open(dir.path().join("lan_pol"), PolicyConfig::default()).unwrap();
+        let lan_id = crate::ticket::NodeIdentity::load_or_create_public(&dir.path().join("lan_id")).unwrap();
+        let lan_blobs = crate::blob_store::BlobStore::open(&dir.path().join("lan_blobs")).unwrap();
+        let lan_router = MeshRouter::spawn(
+            lan_id.secret_key,
+            lan_blobs,
+            lan_policy.clone(),
+            RouterConfig {
+                relay_mode: RelayModeConfig::Disabled,
+                loopback_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let lan_priv = PrivateSyncNode::spawn(
+            &dir.path().join("lan_priv"),
+            Some(&lan_id.endpoint_id),
+            crate::private_sync::PrivateSyncConfig::default(),
+        )
+        .await
+        .unwrap();
+        let lan_state = SidecarState::new(lan_router.clone(), lan_priv.clone(), lan_policy, Some(lan_dl_dir));
+        let lan_app = build_sidecar_router(lan_state);
+        let lan_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = lan_listener.local_addr().unwrap();
+        let lan_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                lan_listener,
+                lan_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        // Client sidecar registers the LAN mDNS peer and slices from it (even though remote URL is unreachable!)
+        let cli_policy = PolicyEngine::open(dir.path().join("cli_pol"), PolicyConfig::default()).unwrap();
+        let cli_id = crate::ticket::NodeIdentity::load_or_create_public(&dir.path().join("cli_id")).unwrap();
+        let cli_blobs = crate::blob_store::BlobStore::open(&dir.path().join("cli_blobs")).unwrap();
+        let cli_router = MeshRouter::spawn(
+            cli_id.secret_key,
+            cli_blobs,
+            cli_policy.clone(),
+            RouterConfig {
+                relay_mode: RelayModeConfig::Disabled,
+                loopback_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let cli_priv = PrivateSyncNode::spawn(
+            &dir.path().join("cli_priv"),
+            Some(&cli_id.endpoint_id),
+            crate::private_sync::PrivateSyncConfig::default(),
+        )
+        .await
+        .unwrap();
+        let cli_state = SidecarState::new(
+            cli_router.clone(),
+            cli_priv.clone(),
+            cli_policy.clone(),
+            Some(client_dl_dir.clone()),
+        );
+        cli_state.lan_mdns_peers.write().insert(
+            "lan-nas-1".to_string(),
+            DiscoveredLanPeer {
+                node_id: "lan-nas-1".to_string(),
+                site: "truenas-lan".to_string(),
+                ip: lan_addr.ip(),
+                http_port: lan_addr.port(),
+                quic_port: 0,
+                last_seen_unix: 1,
+            },
+        );
+        let cli_app = build_sidecar_router(cli_state.clone());
+
+        let resp = cli_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/slice/pull")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "source": {
+                                "provider": "s3_compatible",
+                                "presigned_url": "https://cdn.example.invalid/nosignal_imagery_us_fl.zim",
+                                "idx_presigned_url": "https://cdn.example.invalid/nosignal_imagery_us_fl.zim.idx"
+                            },
+                            "output_filename": "slice_nosignal_imagery_us_fl.zim"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 65_536).await.unwrap();
+        let v: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(v["source_kind"], "lan_mdns");
+        assert_eq!(v["tiles_pulled"], 2);
+        assert_eq!(v["reused_local_tiles"], 0);
+        assert!(cli_policy.runtime_state().lan_download_bytes > 0);
+
+        // Verify SyncJobStatus was recorded with lan_mdns path_kind and completed status!
+        let jobs_resp = cli_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/mesh/sync/jobs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(jobs_resp.status(), StatusCode::OK);
+        let jbytes = axum::body::to_bytes(jobs_resp.into_body(), 65_536).await.unwrap();
+        let jv: Value = serde_json::from_slice(&jbytes).unwrap();
+        let jobs_arr = jv["jobs"].as_array().unwrap();
+        assert_eq!(jobs_arr.len(), 1);
+        assert_eq!(jobs_arr[0]["status"], "completed");
+        assert_eq!(jobs_arr[0]["path_kinds"], json!(["lan_mdns"]));
+
+        // Verify hot-registered in ZimRegistry and immediately servable with HTTP 200 (zero restart!)
+        let tile_resp = cli_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/content/slice_nosignal_imagery_us_fl/tiles/imagery/12/1107/1718.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tile_resp.status(), StatusCode::OK);
+        let served = axum::body::to_bytes(tile_resp.into_body(), 65_536).await.unwrap();
+        assert_eq!(served.as_ref(), t2.as_slice());
+
+        lan_srv.abort();
+        let _ = lan_router.shutdown().await;
+        let _ = lan_priv.shutdown().await;
+        let _ = cli_router.shutdown().await;
+        let _ = cli_priv.shutdown().await;
     }
 }

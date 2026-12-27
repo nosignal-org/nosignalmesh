@@ -631,6 +631,30 @@ impl ZimArchive {
         self.resolve_content_entry(path).is_ok()
     }
 
+    /// Reads all tile content entries (`tiles/*` and `land-tiles/*`) from an OpenZIM archive
+    /// so additive delta-merge slicing can reuse existing local tiles without re-fetching them.
+    pub fn iter_content_tiles(&self) -> ZimResult<Vec<(String, Vec<u8>)>> {
+        if matches!(self.backend, ArchiveBackend::Slice(_)) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for idx in 0..self.header.entry_count {
+            let entry = self.read_dir_entry(idx)?;
+            if entry.namespace != b'C' {
+                continue;
+            }
+            if !entry.url.starts_with("tiles/") && !entry.url.starts_with("land-tiles/") {
+                continue;
+            }
+            if let Ok(resolved) = self.resolve_index(idx) {
+                if let Ok(bytes) = self.read_blob(&resolved) {
+                    out.push((entry.url, bytes));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn cluster_bounds(&self, cluster_number: u32) -> ZimResult<(u64, u64)> {
         if cluster_number >= self.header.cluster_count {
             return Err(ZimError::Corrupt(format!(
@@ -1222,11 +1246,14 @@ fn openzim_tile_path_aliases(clean: &str) -> Vec<String> {
                 alts.push(format!("tiles/{z}/{x}/{y_raw}"));
                 alts.push(format!("tiles/{z}/{x}/{stem}.mvt"));
                 alts.push(format!("tiles/streets/{z}/{x}/{stem}.mvt"));
+                // Rescue legacy slices written before infer_tile_path_and_mime detected MVT .pbf
+                alts.push(format!("tiles/streets/{z}/{x}/{stem}.webp"));
             } else if lower.ends_with(".mvt") {
                 let stem = &y_raw[..y_raw.len() - 4];
                 alts.push(format!("tiles/{z}/{x}/{y_raw}"));
                 alts.push(format!("tiles/{z}/{x}/{stem}.pbf"));
                 alts.push(format!("tiles/streets/{z}/{x}/{stem}.pbf"));
+                alts.push(format!("tiles/streets/{z}/{x}/{stem}.webp"));
             }
         }
         ["tiles", z, x, y_raw] if z.parse::<u32>().is_ok() => {
@@ -1236,11 +1263,13 @@ fn openzim_tile_path_aliases(clean: &str) -> Vec<String> {
                 alts.push(format!("tiles/streets/{z}/{x}/{y_raw}"));
                 alts.push(format!("tiles/{z}/{x}/{stem}.mvt"));
                 alts.push(format!("tiles/streets/{z}/{x}/{stem}.mvt"));
+                alts.push(format!("tiles/streets/{z}/{x}/{stem}.webp"));
             } else if lower.ends_with(".mvt") {
                 let stem = &y_raw[..y_raw.len() - 4];
                 alts.push(format!("tiles/streets/{z}/{x}/{y_raw}"));
                 alts.push(format!("tiles/{z}/{x}/{stem}.pbf"));
                 alts.push(format!("tiles/streets/{z}/{x}/{stem}.pbf"));
+                alts.push(format!("tiles/streets/{z}/{x}/{stem}.webp"));
             }
         }
         _ => {}
@@ -1469,7 +1498,10 @@ fn parse_nsmslic1_idx(raw_idx: &[u8], file_size: u64) -> ZimResult<SliceArchiveD
             || zim_filename
                 .as_deref()
                 .map(|s| {
-                    let l = s.to_ascii_lowercase();
+                    let mut l = s.to_ascii_lowercase();
+                    while let Some(rest) = l.strip_prefix("slice_") {
+                        l = rest.to_string();
+                    }
                     l.starts_with("streetzim")
                         || l.starts_with("osm-")
                         || l.starts_with("nosignal_streets")
@@ -1629,12 +1661,40 @@ pub struct LoopbackArchiveSummary {
     pub storage_origin: String,
 }
 
+fn file_len_and_mtime_ns(path: &Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (meta.len(), mtime_ns)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
 #[derive(Debug)]
 pub struct RegisteredZim {
     pub archive: Arc<ZimArchive>,
     pub summary: LoopbackArchiveSummary,
     pub path: Option<PathBuf>,
     pub idx_path: Option<PathBuf>,
+    pub file_len: u64,
+    pub modified_unix_ns: u128,
+}
+
+impl RegisteredZim {
+    /// Returns `true` if this disk-backed `.zim` changed size or mtime since it was opened.
+    pub fn is_stale_on_disk(&self) -> bool {
+        let Some(ref p) = self.path else {
+            return false;
+        };
+        let (len, mtime_ns) = file_len_and_mtime_ns(p);
+        len != self.file_len || mtime_ns != self.modified_unix_ns
+    }
 }
 
 /// Thread-safe registry of mounted `.zim` archives supporting filesystem paths,
@@ -1731,11 +1791,14 @@ impl ZimRegistry {
         if let Some(id) = custom_id {
             summary.archive_id = id;
         }
+        let (file_len, modified_unix_ns) = file_len_and_mtime_ns(&path_buf);
         let reg = Arc::new(RegisteredZim {
             archive,
             summary: summary.clone(),
             path: Some(path_buf),
             idx_path: resolved_idx_path,
+            file_len,
+            modified_unix_ns,
         });
         self.archives
             .write()
@@ -1808,6 +1871,8 @@ impl ZimRegistry {
             summary: summary.clone(),
             path: None,
             idx_path: None,
+            file_len: summary.size_bytes,
+            modified_unix_ns: 0,
         });
         self.archives
             .write()
@@ -1826,6 +1891,63 @@ impl ZimRegistry {
 
     pub fn get(&self, archive_id: &str) -> Option<Arc<RegisteredZim>> {
         self.archives.read().get(archive_id).cloned()
+    }
+
+    /// Re-opens and atomically replaces a disk-backed `.zim` entry if its `(len, mtime)` changed
+    /// on disk (e.g. after an additive PACE slice overwrite). Returns `true` if reloaded.
+    pub fn reload_if_changed(&self, archive_id: &str) -> bool {
+        let Some(reg) = self.get(archive_id) else {
+            return false;
+        };
+        if !reg.is_stale_on_disk() {
+            return false;
+        }
+        let Some(ref path) = reg.path else {
+            return false;
+        };
+        if !path.is_file() {
+            return false;
+        }
+        self.register_path_with_id(
+            Some(archive_id),
+            path,
+            reg.idx_path.as_deref(),
+            reg.summary.storage_origin.clone(),
+        )
+        .is_ok()
+    }
+
+    /// Reloads all disk-backed registered `.zim` entries whose `(len, mtime)` changed on disk.
+    pub fn reload_all_changed(&self) -> usize {
+        let stale: Vec<(String, PathBuf, Option<PathBuf>, String)> = self
+            .archives
+            .read()
+            .iter()
+            .filter_map(|(id, reg)| {
+                if reg.is_stale_on_disk() {
+                    reg.path.as_ref().filter(|p| p.is_file()).map(|p| {
+                        (
+                            id.clone(),
+                            p.clone(),
+                            reg.idx_path.clone(),
+                            reg.summary.storage_origin.clone(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut reloaded = 0usize;
+        for (id, path, idx_path, origin) in stale {
+            if self
+                .register_path_with_id(Some(&id), &path, idx_path.as_deref(), origin)
+                .is_ok()
+            {
+                reloaded += 1;
+            }
+        }
+        reloaded
     }
 
     pub fn get_by_filename(&self, filename: &str) -> Option<Arc<RegisteredZim>> {
@@ -3865,5 +3987,63 @@ mod tests {
         assert_eq!(a_sum.layer_kind.as_deref(), Some("addresses"));
         assert!(a_sum.tiers.contains(&"addresses".to_string()));
         assert!(!a_sum.tiers.contains(&"terrain-base".to_string()));
+    }
+
+    #[test]
+    fn zim_registry_reloads_overwritten_archive_on_size_or_mtime_change() {
+        let dir = TempDir::new().unwrap();
+        let path = dir
+            .path()
+            .join("slice_nosignal_imagery_us_fl_z13_2026-12.zim");
+        let tile1 = b"RIFF\x10\x00\x00\x00WEBPVP8 \x01\x02\x03\x04".to_vec();
+        let tile2 = b"RIFF\x10\x00\x00\x00WEBPVP8 \x05\x06\x07\x08".to_vec();
+
+        write_minimal_zim(
+            &path,
+            &MinimalZimMetadata {
+                name: "us-fl".into(),
+                title: "Florida Imagery".into(),
+                region: Some("us-fl".into()),
+                ..Default::default()
+            },
+            &[("imagery/12/1107/1717".into(), tile1.clone())],
+        )
+        .unwrap();
+
+        let reg = ZimRegistry::new();
+        reg.register_path(&path, None, "downloads").unwrap();
+        let aid = "slice_nosignal_imagery_us_fl_z13_2026-12";
+        assert!(reg
+            .resolve_content_with_addenda(aid, "tiles/imagery/12/1107/1717.webp")
+            .is_ok());
+        assert!(reg
+            .resolve_content_with_addenda(aid, "tiles/imagery/12/1107/1718.webp")
+            .is_err());
+
+        // Overwrite with expanded merged archive containing tile1 + tile2
+        write_minimal_zim(
+            &path,
+            &MinimalZimMetadata {
+                name: "us-fl".into(),
+                title: "Florida Imagery".into(),
+                region: Some("us-fl".into()),
+                ..Default::default()
+            },
+            &[
+                ("imagery/12/1107/1717".into(), tile1.clone()),
+                ("imagery/12/1107/1718".into(), tile2.clone()),
+            ],
+        )
+        .unwrap();
+
+        assert!(reg.reload_if_changed(aid), "must detect overwrite and reload");
+        assert!(
+            !reg.reload_if_changed(aid),
+            "subsequent check with unchanged file must be a no-op"
+        );
+        let (reloaded, entry) = reg
+            .resolve_content_with_addenda(aid, "tiles/imagery/12/1107/1718.webp")
+            .expect("newly added tile must resolve immediately after reload");
+        assert_eq!(reloaded.archive.read_blob(&entry).unwrap(), tile2);
     }
 }
