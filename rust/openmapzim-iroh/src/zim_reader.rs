@@ -1297,6 +1297,8 @@ fn guess_slice_mime_type(path: &str) -> &'static str {
         "application/json; charset=utf-8"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".avif") {
+        "image/avif"
     } else if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -4045,5 +4047,19 @@ mod tests {
             .resolve_content_with_addenda(aid, "tiles/imagery/12/1107/1718.webp")
             .expect("newly added tile must resolve immediately after reload");
         assert_eq!(reloaded.archive.read_blob(&entry).unwrap(), tile2);
+    }
+
+    #[test]
+    fn guess_slice_mime_type_supports_avif_and_tile_formats() {
+        assert_eq!(guess_slice_mime_type("tiles/imagery/17/35432/55812.avif"), "image/avif");
+        assert_eq!(guess_slice_mime_type("tiles/17/1/2.AVIF"), "image/avif");
+        assert_eq!(guess_slice_mime_type("tiles/17/1/2.webp"), "image/webp");
+        assert_eq!(guess_slice_mime_type("tiles/17/1/2.png"), "image/png");
+        assert_eq!(guess_slice_mime_type("tiles/17/1/2.jpg"), "image/jpeg");
+        assert_eq!(guess_slice_mime_type("tiles/17/1/2.jpeg"), "image/jpeg");
+        assert_eq!(guess_slice_mime_type("tiles/14/1/2.pbf"), "application/x-protobuf");
+        assert_eq!(guess_slice_mime_type("tiles/14/1/2.mvt"), "application/x-protobuf");
+        assert_eq!(guess_slice_mime_type("map-config.json"), "application/json; charset=utf-8");
+        assert_eq!(guess_slice_mime_type("blob.bin"), "application/octet-stream");
     }
 }

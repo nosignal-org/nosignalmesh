@@ -15,12 +15,15 @@ import {
   evaluateAreaLayers,
   evaluateConcentricPaceAreas,
   getActiveAreaBbox,
+  hasSpatialIndexUrl,
+  isMarineUhdPack,
   isTilePyramidSliceablePack,
   normalizeAreaUpdatedPayload,
   normalizeStoreIntentPayload,
   paceRadiusToBbox,
   parseStoreLaunchState,
   partitionDownloadPlans,
+  ringsForLayerAndScope,
   searchQuickPlacesAndStates,
   STORE_LAYER_GROUPS,
   STORE_LAYERS,
@@ -46,6 +49,8 @@ const SAMPLE_CATALOG = [
     bbox: [-113.2, 37.1, -112.0, 37.8],
     size_bytes: 420_000_000,
     sliceable: true,
+    url: "https://packs.example/nosignal_terrain_uhd_ut_zion_bryce.zim",
+    idx_url: "https://packs.example/nosignal_terrain_uhd_ut_zion_bryce.zim.idx",
   },
   {
     filename: "nosignal_streets_us_ut_2026-12.zim",
@@ -97,6 +102,8 @@ const SAMPLE_CATALOG = [
     bounds: [-114.05, 37.0, -109.04, 42.0],
     size_bytes: 3_200_000_000,
     sliceable: true,
+    url: "https://packs.example/nosignal_imagery_us_ut_2026-12.zim",
+    idx_url: "https://packs.example/nosignal_imagery_us_ut_2026-12.zim.idx",
   },
   {
     filename: "nosignal_pois_us_ut_2026-12.zim",
@@ -713,4 +720,137 @@ test("only tile-pyramid packs (terrain, terrain_uhd, imagery, streets, marine) a
       `${expectedFull} MUST route to /api/mesh/quickstart whole-pack download`
     );
   }
+});
+
+test("marinezim_s102_uhd_* / marine-uhd PACE slicing requests maxZoom=18 (capturing z16-z17) when idx_url is present", () => {
+  const s102UhdPack = {
+    filename: "marinezim_s102_uhd_us_gulf_20261214.zim",
+    title: "US Gulf Coast 1m S-102 UHD Bathymetry",
+    layer_type: "marine-s102-uhd",
+    state_code: "FL",
+    bounds: [-97.8, 24.3, -80.0, 31.0],
+    size_bytes: 1_980_000_000,
+    sliceable: true,
+    url: "https://packs.example/marinezim_s102_uhd_us_gulf_20261214.zim",
+    idx_url: "https://packs.example/marinezim_s102_uhd_us_gulf_20261214.zim.idx",
+  };
+
+  assert.equal(isMarineUhdPack(s102UhdPack), true);
+  assert.equal(hasSpatialIndexUrl(s102UhdPack), true);
+  assert.equal(isTilePyramidSliceablePack(s102UhdPack), true);
+  assert.equal(canRemoteSlicePack(s102UhdPack), true);
+
+  const ringSpec = ringsForLayerAndScope("marine", "inner", 12, 40, s102UhdPack);
+  assert.equal(ringSpec.maxZoom, 18);
+  assert.deepEqual(ringSpec.rings, [{ radius_mi: 12, min_zoom: 0, max_zoom: 18 }]);
+
+  const tampaConfig = {
+    preset: "custom",
+    areaMode: "pace",
+    centerLon: -82.75,
+    centerLat: 27.61,
+    innerRadiusMi: 12,
+    outerRadiusMi: 40,
+    outerEnabled: false,
+    selectedStates: ["FL"],
+  };
+  const evalRes = evaluateConcentricPaceAreas([s102UhdPack], tampaConfig, new Set());
+  const sel = computeConcentricSelection(
+    evalRes,
+    tampaConfig,
+    new Set(["marine"]),
+    new Set(),
+    true,
+    100_000_000_000,
+    500_000_000_000
+  );
+
+  assert.equal(sel.packPlans.length, 1);
+  const plan = sel.packPlans[0];
+  assert.equal(plan.sliceable, true);
+  assert.equal(plan.maxZoom, 18);
+  assert.deepEqual(plan.rings, [{ radius_mi: 12, min_zoom: 0, max_zoom: 18 }]);
+  assert.ok(
+    plan.estimatedBytes < s102UhdPack.size_bytes * 0.25,
+    `Expected compact coastal slice estimate, got ${plan.estimatedBytes}`
+  );
+
+  const { slicePlans, fullPackFilenames } = partitionDownloadPlans(sel.packPlans, true, "pace");
+  assert.equal(slicePlans.length, 1);
+  assert.equal(fullPackFilenames.length, 0);
+
+  const pullBody = buildSliceRequestBody(plan, tampaConfig, evalRes.effectiveBbox, null, true);
+  assert.equal(pullBody.max_zoom, 18);
+  assert.equal(pullBody.bullseye[0].rings[0].max_zoom, 18);
+  assert.equal(pullBody.source.idx_presigned_url, s102UhdPack.idx_url);
+});
+
+test("marinezim_* NOAA ENC packs with idx_url: null/empty are NOT sliceable and report honest full-pack byte estimates", () => {
+  const gulfEncNoIdx = {
+    filename: "marinezim_us_gulf_20261214.zim",
+    title: "NOAA ENC US Gulf Coast",
+    project: "marine",
+    state_code: "FL",
+    bounds: [-97.8, 25.8, -82.5, 31.0],
+    size_bytes: 1_850_000_000,
+    sliceable: true, // Even if catalog flag is stale/true, missing idx_url must force full-pack!
+    url: "https://packs.example/marinezim_us_gulf_20261214.zim",
+    idx_url: null,
+  };
+  const flKeysEncBlankIdx = {
+    filename: "marinezim_us_se_fl_keys_20261214.zim",
+    title: "NOAA ENC US Southeast & Florida Keys",
+    project: "marine",
+    state_code: "FL",
+    bounds: [-83.6, 24.3, -79.8, 28.6],
+    size_bytes: 1_750_000_000,
+    url: "https://packs.example/marinezim_us_se_fl_keys_20261214.zim",
+    idx_url: "   ",
+  };
+
+  for (const encPack of [gulfEncNoIdx, flKeysEncBlankIdx]) {
+    assert.equal(hasSpatialIndexUrl(encPack), false);
+    assert.equal(isTilePyramidSliceablePack(encPack), false);
+    assert.equal(canRemoteSlicePack(encPack), false);
+    const est = estimatePackBytesForArea(encPack, "pace", [-82.95, 27.4, -82.55, 27.8]);
+    assert.equal(est.sliced, false);
+    assert.equal(est.bytes, encPack.size_bytes);
+  }
+
+  const tampaConfig = {
+    preset: "custom",
+    areaMode: "pace",
+    centerLon: -82.75,
+    centerLat: 27.61,
+    innerRadiusMi: 12,
+    outerRadiusMi: 40,
+    outerEnabled: false,
+    selectedStates: ["FL"],
+  };
+  const evalRes = evaluateConcentricPaceAreas(
+    [gulfEncNoIdx, flKeysEncBlankIdx],
+    tampaConfig,
+    new Set()
+  );
+  const sel = computeConcentricSelection(
+    evalRes,
+    tampaConfig,
+    new Set(["marine"]),
+    new Set(),
+    true,
+    100_000_000_000,
+    500_000_000_000
+  );
+
+  // Honest full-pack total: 1.85 GB + 1.75 GB = 3.60 GB (NOT a misleading ~182 MB slice estimate!)
+  assert.equal(sel.estimatedBytes, 3_600_000_000);
+  assert.equal(sel.fullBytes, 3_600_000_000);
+  assert.equal(sel.hasSliceableSelected, false);
+
+  const { slicePlans, fullPackFilenames } = partitionDownloadPlans(sel.packPlans, true, "pace");
+  assert.equal(slicePlans.length, 0);
+  assert.deepEqual(fullPackFilenames.sort(), [
+    "marinezim_us_gulf_20261214.zim",
+    "marinezim_us_se_fl_keys_20261214.zim",
+  ]);
 });

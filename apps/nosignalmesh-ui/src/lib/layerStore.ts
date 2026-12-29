@@ -5,7 +5,7 @@ import type {
   StoreEmbedMode,
   StoreIntent,
 } from "../types.ts";
-import { inferCategory, inferIsDuplicatePilot, inferSliceable, inferStateLabel } from "./catalog.ts";
+import { inferCategory, inferIsDuplicatePilot, inferStateLabel } from "./catalog.ts";
 
 export type BBox = [number, number, number, number]; // [west, south, east, north]
 
@@ -762,11 +762,33 @@ export function isTilePyramidLayer(layerId: StoreLayerId | null | undefined): bo
   return layerId != null && SLICEABLE_TILE_PYRAMID_LAYERS.has(layerId);
 }
 
+export function isMarineUhdPack(pack: CatalogPack | null | undefined): boolean {
+  if (!pack) return false;
+  if (inferCategory(pack) === "marine-uhd") return true;
+  const fn = String(pack.filename || "").toLowerCase();
+  const lt = String(pack.layer_type || pack.layer_kind || "").toLowerCase();
+  return (
+    lt === "marine-uhd" ||
+    lt === "marine-s102-uhd" ||
+    fn.includes("s102_uhd") ||
+    fn.includes("s102-uhd") ||
+    fn.includes("marine_uhd") ||
+    fn.includes("marine-uhd") ||
+    fn.includes("marine_bathy_uhd")
+  );
+}
+
+export function hasSpatialIndexUrl(pack: CatalogPack | null | undefined): boolean {
+  return typeof pack?.idx_url === "string" && pack.idx_url.trim().length > 0;
+}
+
 /**
  * Only raster/MVT tile-pyramid packs (terrain, 1m UHD terrain, imagery, streets, marine)
- * support `.zim.idx` tile-range slicing via `/api/remote/slice/pull`.
- * Compact GeoJSON/SQLite/graph packs (trails, POIs, routing, addresses, boundaries,
- * landcover, HAM, UI) must ALWAYS download whole via `/api/mesh/quickstart`.
+ * that publish an actual non-empty `.zim.idx` sidecar URL (`pack.idx_url`) support
+ * tile-range slicing via `/api/remote/slice/pull`.
+ * Non-indexed packs (e.g. NOAA ENC `marinezim_*` with `idx_url: null`) and compact
+ * non-tile packs (trails, POIs, routing, addresses, boundaries, landcover, HAM, UI)
+ * report honest full-pack sizes and ALWAYS download whole via `/api/mesh/quickstart`.
  */
 export function isTilePyramidSliceablePack(
   pack: CatalogPack,
@@ -774,7 +796,7 @@ export function isTilePyramidSliceablePack(
 ): boolean {
   const resolved = layerId ?? classifyPackToStoreLayer(pack);
   if (!isTilePyramidLayer(resolved)) return false;
-  return Boolean(pack.idx_url || pack.sliceable || inferSliceable(pack));
+  return hasSpatialIndexUrl(pack);
 }
 
 export function canRemoteSlicePack(
@@ -1137,7 +1159,8 @@ export function ringsForLayerAndScope(
   layerId: StoreLayerId,
   scope: "inner" | "outer" | "both",
   innerRadiusMi: number,
-  outerRadiusMi: number
+  outerRadiusMi: number,
+  pack?: CatalogPack | null
 ): { rings: BullseyeRingSpec[]; maxZoom: number } {
   const safeInner = clampInnerRadiusMi(innerRadiusMi);
   const safeOuter = Math.max(safeInner + 5, clampOuterRadiusMi(outerRadiusMi));
@@ -1146,6 +1169,13 @@ export function ringsForLayerAndScope(
     return {
       rings: [{ radius_mi: safeInner, min_zoom: 14, max_zoom: 17 }],
       maxZoom: 17,
+    };
+  }
+  if (layerId === "marine" && isMarineUhdPack(pack)) {
+    const rad = scope === "outer" ? safeOuter : safeInner;
+    return {
+      rings: [{ radius_mi: rad, min_zoom: 0, max_zoom: 18 }],
+      maxZoom: 18,
     };
   }
   if (layerId === "imagery") {
@@ -1378,7 +1408,8 @@ export function computeConcentricSelection(
         layerId,
         packScope,
         config.innerRadiusMi,
-        config.outerRadiusMi
+        config.outerRadiusMi,
+        entry.pack
       );
       const ringSig =
         config.areaMode === "pace"

@@ -32,6 +32,7 @@ import {
   canRemoteSlicePack,
   clampInnerRadiusMi,
   clampOuterRadiusMi,
+  classifyPackToStoreLayer,
   computeConcentricSelection,
   computeSelectionStorage,
   DEFAULT_INNER_RADIUS_MI,
@@ -50,6 +51,7 @@ import {
   paceRadiusToBbox,
   partitionDownloadPlans,
   QUICK_PLACES,
+  ringsForLayerAndScope,
   statesIntersectingBbox,
   STORE_LAYER_GROUPS,
   US_STATES,
@@ -1066,13 +1068,21 @@ export function LayerStoreWizard({
             label: sliceLabel,
             isDeltaMerge,
           });
+          const pageLayer = classifyPackToStoreLayer(p) ?? "terrain_base";
+          const { rings: pageRings, maxZoom: pageMaxZoom } = ringsForLayerAndScope(
+            pageLayer,
+            "inner",
+            radiusMi,
+            radiusMi + 10,
+            p
+          );
           const body: Record<string, unknown> = {
             source: {
               provider: "s3_compatible",
               presigned_url: p.url,
-              idx_presigned_url: p.idx_url || `${p.url}.idx`,
+              idx_presigned_url: p.idx_url,
             },
-            max_zoom: 14,
+            max_zoom: pageMaxZoom,
             output_filename: `slice_${p.filename}`,
           };
           if (areaMode === "pace" && !polygonVertices) {
@@ -1081,7 +1091,7 @@ export function LayerStoreWizard({
                 name: "PACE AOI",
                 lat: centerLat,
                 lon: centerLon,
-                rings: [{ radius_mi: radiusMi, min_zoom: 0, max_zoom: 14 }],
+                rings: pageRings.map((r) => ({ ...r, radius_mi: radiusMi })),
               },
             ];
           } else {

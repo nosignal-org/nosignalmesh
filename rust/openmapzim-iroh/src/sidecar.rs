@@ -1808,6 +1808,32 @@ async fn serve_desktop_zim_entry(
     }
 }
 
+fn zim_entry_cache_control(clean_path: &str, is_ui_mount: bool) -> &'static str {
+    if is_ui_mount {
+        return "no-cache, must-revalidate";
+    }
+    let normalized = clean_path.trim_start_matches('/').to_ascii_lowercase();
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+
+    // HTML entrypoints and mutable descriptor manifests MUST ALWAYS revalidate so upgraded
+    // or overwritten ZIMs are never pinned behind WKWebView / browser immutable NetworkCache.
+    if normalized.ends_with(".html")
+        || normalized.ends_with(".htm")
+        || file_name == "map-config.json"
+        || file_name == "manifest.json"
+        || file_name == "catalog.json"
+    {
+        return "no-cache, must-revalidate";
+    }
+
+    // Keep immutable caching strictly for tile pyramids (`tiles/*`) and content-hashed bundles (`assets/*`).
+    if normalized.starts_with("tiles/") || normalized.starts_with("assets/") {
+        return "public, max-age=86400, immutable";
+    }
+
+    "no-cache, must-revalidate"
+}
+
 fn serve_zim_entry_sync(
     registry: &ZimRegistry,
     archive_id: &str,
@@ -1833,14 +1859,17 @@ fn serve_zim_entry_sync(
         return (StatusCode::FORBIDDEN, "Private archive").into_response();
     }
 
+    let archive_len = reg.file_len.max(reg.archive.file_size());
     let etag = format!(
-        "\"{:x}-{}-{}\"",
-        reg.archive.file_size(),
+        "\"{:x}-{:x}-{}-{}\"",
+        archive_len,
+        reg.modified_unix_ns,
         resolved.cluster_number,
         resolved.blob_number
     );
+    let cache_control = zim_entry_cache_control(clean_path, is_ui_mount);
     let mut resp = if let Some(raw_range) = range_hdr {
-        serve_zim_entry_range(&reg.archive, &resolved, raw_range, &etag, is_head)
+        serve_zim_entry_range(&reg.archive, &resolved, raw_range, &etag, cache_control, is_head)
     } else {
         match reg.archive.read_blob(&resolved) {
             Ok(bytes) => {
@@ -1871,14 +1900,7 @@ fn serve_zim_entry_sync(
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ETAG, etag.as_str())
                     .header(header::CONTENT_LENGTH, len)
-                    .header(
-                        header::CACHE_CONTROL,
-                        if is_ui_mount {
-                            "no-cache"
-                        } else {
-                            "public, max-age=86400, immutable"
-                        },
-                    );
+                    .header(header::CACHE_CONTROL, cache_control);
                 if is_gzip_payload {
                     builder = builder.header(header::CONTENT_ENCODING, "gzip");
                 }
@@ -1912,6 +1934,7 @@ fn serve_zim_entry_range(
     resolved: &ResolvedEntry,
     raw_range: &str,
     etag: &str,
+    cache_control: &'static str,
     is_head: bool,
 ) -> Response {
     let (total_len, preloaded_full) = match archive.uncompressed_blob_span(resolved) {
@@ -1959,6 +1982,7 @@ fn serve_zim_entry_range(
                 .header(header::CONTENT_TYPE, resolved.mimetype.as_str())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, cache_control)
                 .header(
                     header::CONTENT_RANGE,
                     format!("bytes {start}-{end}/{total_len}"),
@@ -1983,6 +2007,7 @@ fn serve_zim_entry_range(
                 .header(header::CONTENT_TYPE, resolved.mimetype.as_str())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, cache_control)
                 .header(header::CONTENT_LENGTH, len)
                 .body(body)
                 .unwrap()
@@ -10819,6 +10844,140 @@ mod tests {
                 "legacy streets .webp rescue must emit Content-Encoding: gzip"
             );
         }
+    }
+
+    #[test]
+    fn sidecar_serve_zim_entry_cache_control_and_etag_invalidate_on_overwrite() {
+        // 1. Direct policy verification across all entry classes
+        for no_cache_path in [
+            "index.html",
+            "sub/embed.htm",
+            "map-config.json",
+            "manifest.json",
+            "catalog.json",
+            "data/trails_roads.geojson",
+        ] {
+            let cc = zim_entry_cache_control(no_cache_path, false);
+            assert_eq!(
+                cc, "no-cache, must-revalidate",
+                "expected no-cache, must-revalidate for {no_cache_path}"
+            );
+        }
+        for immutable_path in [
+            "assets/index-deadbeef.js",
+            "assets/style-12345678.css",
+            "assets/decoder-abcd1234.wasm",
+            "tiles/12/762/1590.pbf",
+            "tiles/imagery/10/1/2.webp",
+        ] {
+            let cc = zim_entry_cache_control(immutable_path, false);
+            assert_eq!(
+                cc, "public, max-age=86400, immutable",
+                "expected immutable Cache-Control for {immutable_path}"
+            );
+            assert_eq!(
+                zim_entry_cache_control(immutable_path, true),
+                "no-cache, must-revalidate",
+                "UI mount must never emit immutable"
+            );
+        }
+
+        // 2. End-to-end serve_zim_entry_sync on a real openZIM archive (index.html, map-config.json, tiles/*)
+        let dir = TempDir::new().unwrap();
+        let zim_path = dir.path().join("openmapzim_viewer.zim");
+
+        crate::remote_range::write_minimal_zim(
+            &zim_path,
+            &crate::remote_range::MinimalZimMetadata {
+                name: "openmapzim_viewer".into(),
+                title: "NoSignalMaps Viewer v1".into(),
+                ..Default::default()
+            },
+            &[("tiles/12/762/1590.pbf".into(), b"MVT_PAYLOAD".to_vec())],
+        )
+        .unwrap();
+
+        let registry = ZimRegistry::new();
+        registry
+            .register_path(&zim_path, None, "test")
+            .expect("register viewer zim v1");
+
+        // HTML entrypoint and map-config.json MUST revalidate (never immutable)
+        for path in ["index.html", "map-config.json"] {
+            let resp = serve_zim_entry_sync(&registry, "openmapzim_viewer", path, None, false, false);
+            assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+            let cc = resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                cc.contains("no-cache") && cc.contains("must-revalidate"),
+                "expected no-cache, must-revalidate on {path}, got '{cc}'"
+            );
+            assert!(
+                !cc.contains("immutable") && !cc.contains("max-age=86400"),
+                "must NOT emit immutable/max-age=86400 on {path}, got '{cc}'"
+            );
+        }
+
+        // Tile pyramids keep immutable caching
+        let tile_resp = serve_zim_entry_sync(
+            &registry,
+            "openmapzim_viewer",
+            "tiles/12/762/1590.pbf",
+            None,
+            false,
+            false,
+        );
+        assert_eq!(tile_resp.status(), StatusCode::OK);
+        assert_eq!(
+            tile_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=86400, immutable")
+        );
+
+        // ETag MUST include (file_len, modified_unix_ns) and change when ZIM is overwritten
+        let reg_v1 = registry.get("openmapzim_viewer").unwrap();
+        let resp_v1 = serve_zim_entry_sync(&registry, "openmapzim_viewer", "index.html", None, false, false);
+        let etag_v1 = resp_v1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert!(
+            etag_v1.contains(&format!("{:x}-{:x}-", reg_v1.file_len, reg_v1.modified_unix_ns)),
+            "ETag must embed (file_len, modified_unix_ns), got {etag_v1}"
+        );
+
+        // Overwrite the ZIM on disk with an upgraded v2 viewer (different size & mtime)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        crate::remote_range::write_minimal_zim(
+            &zim_path,
+            &crate::remote_range::MinimalZimMetadata {
+                name: "openmapzim_viewer".into(),
+                title: "NoSignalMaps Viewer v2 Upgraded".into(),
+                description: "Fresh upgraded viewer bundle for cache invalidation test".into(),
+                ..Default::default()
+            },
+            &[("tiles/12/762/1590.pbf".into(), b"MVT_PAYLOAD_V2".to_vec())],
+        )
+        .unwrap();
+        assert!(
+            registry.reload_if_changed("openmapzim_viewer"),
+            "ZimRegistry must detect overwritten ZIM"
+        );
+        let resp_v2 = serve_zim_entry_sync(&registry, "openmapzim_viewer", "index.html", None, false, false);
+        let etag_v2 = resp_v2
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(etag_v1, etag_v2, "ETag must change after ZIM overwrite");
     }
 
     #[test]
